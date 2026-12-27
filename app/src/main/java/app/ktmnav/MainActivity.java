@@ -26,7 +26,10 @@ import app.ktmnav.backend.NavApps;
 import app.ktmnav.backend.NavDestination;
 import app.ktmnav.backend.NavHistory;
 import app.ktmnav.backend.NavLauncher;
+import app.ktmnav.backend.TrafficSide;
+import app.ktmnav.backend.TurnIcon;
 import app.ktmnav.backend.obd.ObdManager;
+import app.ktmnav.backend.ride.RidePrefs;
 import app.ktmnav.backend.ride.RouteStore;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -203,6 +206,11 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     ImageView icon(int res, int color, int size) {
         ImageView v = new ImageView(this); v.setImageResource(res); v.setImageTintList(ColorStateList.valueOf(color));
         v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); v.setMinimumWidth(dp(size)); v.setMinimumHeight(dp(size)); return v;
+    }
+    Drawable turnGlyph(TurnIcon icon, int size) { return new TurnGlyphDrawable(icon, accentIcon, line, dp(size)); }
+    ImageView turnTile(TurnIcon icon) {
+        ImageView v = new ImageView(this); v.setImageDrawable(turnGlyph(icon, 40)); v.setScaleType(ImageView.ScaleType.CENTER); v.setBackground(shape(tile, RADIUS_TILE, false));
+        v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); return v;
     }
     FrameLayout iconTile(int res) {
         FrameLayout f = new FrameLayout(this); f.setId(R.id.row_icon); f.setBackground(shape(tile, RADIUS_TILE, false));
@@ -436,16 +444,18 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         boolean guiding = guiding(), show = preview || guiding;
         activePanel.setVisibility(show ? View.VISIBLE : View.GONE); idlePanel.setVisibility(show ? View.GONE : View.VISIBLE);
         String source = preview ? "Google Maps" : value(bridge.getSource(), "DASHBOARD");
-        sourceView.setText("DASHBOARD".equals(source) ? tr("Navigation") : source);
-        Drawable d = sourceDrawable(source); sourceIcon.setImageDrawable(d); sourceIcon.setVisibility(d == null ? View.GONE : View.VISIBLE);
-        liveTag.setText(tr(preview ? "Preview" : "Live"));
-        distanceView.setText(preview ? "250 m" : value(bridge.getDistance(), "—"));
-        roadView.setText(preview ? "Turn right onto Lakeside Road" : value(bridge.getRoad(), ""));
-        etaView.setText(preview ? "10:42" : value(bridge.getEta(), "—"));
-        remainingView.setText(preview ? "12.4 km" : value(bridge.getRemaining(), "—"));
-        guidanceHint.setText(tr(preview ? "Preview only · no data sent to your bike" : bridge.isConnected() ? "Forwarding to your motorcycle" : "Navigation received · connect your motorcycle"));
-        dash.turn = preview ? "RIGHT" : value(bridge.getTurn(), "IDLE"); dash.setContentDescription(tr("Dashboard direction: ") + dash.turn.toLowerCase(Locale.ROOT).replace('_', ' ')); dash.invalidate();
-        if (openNavButton != null) {
+        setTextIfChanged(sourceView, "DASHBOARD".equals(source) ? tr("Navigation") : source);
+        boolean newSource = !source.equals(sourceIcon.getTag());
+        if (newSource) { Drawable d = sourceDrawable(source); sourceIcon.setTag(source); sourceIcon.setImageDrawable(d); sourceIcon.setVisibility(d == null ? View.GONE : View.VISIBLE); }
+        setTextIfChanged(liveTag, tr(preview ? "Preview" : "Live"));
+        setTextIfChanged(distanceView, preview ? "250 m" : value(bridge.getDistance(), "—"));
+        setTextIfChanged(roadView, preview ? "Turn right onto Lakeside Road" : value(bridge.getRoad(), ""));
+        setTextIfChanged(etaView, preview ? "10:42" : value(bridge.getEta(), "—"));
+        setTextIfChanged(remainingView, preview ? "12.4 km" : value(bridge.getRemaining(), "—"));
+        setTextIfChanged(guidanceHint, tr(preview ? "Preview only · no data sent to your bike" : bridge.isConnected() ? "Forwarding to your motorcycle" : "Navigation received · connect your motorcycle"));
+        dash.show(preview ? TurnIcon.QUITE_RIGHT : TurnNames.parse(bridge.getTurn()));
+        if (openNavButton != null && (newSource || !Boolean.valueOf(show).equals(openNavButton.getTag()))) {
+            openNavButton.setTag(show);
             NavApps.App sourceApp = guiding && !preview ? NavApps.byName(source) : null;
             boolean canOpen = sourceApp != null && installedVariant(sourceApp.canonicalPackage()) != null;
             if (canOpen) setTextIfChanged(openNavButton, tr("Open ") + sourceApp.name);
@@ -476,6 +486,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         if (!notificationAccess()) items.add(new SetupItem("access", R.drawable.ic_notifications, "Notification access", "To forward navigation", "Allow", this::openNotificationAccess));
         if (!postNotificationsAllowed()) items.add(new SetupItem("notify", R.drawable.ic_notifications_active, "Notifications", "Shows the connection status", "Allow", this::requestPostNotifications));
         if (!batteryExempt()) items.add(new SetupItem("battery", R.drawable.ic_battery_full, "Background activity", "Keeps the connection alive", "Allow", this::requestBatteryExemption));
+        if (liveDistance() && !granted(Manifest.permission.ACCESS_FINE_LOCATION)) items.add(new SetupItem("location", R.drawable.ic_location_on, "Precise location", "For the live distance to each turn", "Allow", () -> requestPreciseLocation(this::render)));
         if (bridge.getBikes().isEmpty()) items.add(new SetupItem("bike", R.drawable.ic_two_wheeler, "Add your motorcycle", "Pair it in Garage", "Add", this::goAddBike));
         return items;
     }
@@ -717,6 +728,12 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     private Runnable afterRuntime;
     boolean granted(String permission) { return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED; }
     String[] translateAll(String[] english) { return UiText.translate(this, english); }
+    private boolean liveDistance() { return RidePrefs.liveDistanceEnabled(prefs()); }
+    void requestPreciseLocation(Runnable after) {
+        requestRuntime("Allow location access?",
+            "KTMnav uses precise location to count down the distance to the next turn, for the speed alert and to record rides you choose to record. Location stays on this phone and is never uploaded. Android asks for permission next.",
+            RideToolsScreen.LOCATION, REQUEST_LOCATION, after);
+    }
     void requestRuntime(String title, String message, String[] permissions, int code, Runnable after) {
         new AlertDialog.Builder(this).setTitle(tr(title)).setMessage(tr(message)).setNegativeButton(tr("Not now"), null)
             .setPositiveButton(tr("Continue"), (d, w) -> { afterRuntime = after; requestPermissions(permissions, code); }).show();
@@ -978,6 +995,12 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         NavApps.App navApp = preferredApp();
         navRow(nav, R.drawable.ic_map, "Navigation app", navApp.name + (installedVariant(navApp.canonicalPackage()) == null ? " · " + tr("Not installed") : ""), this::chooseNavigateApp);
         prefRow(nav, R.drawable.ic_two_wheeler, "Two-wheeler routes in Google Maps", "Where Google offers them; otherwise driving routes", NavLauncher.PREF_TWO_WHEELER, false);
+        switchRow(nav, R.drawable.ic_location_on, "Live distance countdown", "Counts down the metres to each turn between navigation app updates", liveDistance(), (v, on) -> {
+            prefs().edit().putBoolean(RidePrefs.LIVE_DISTANCE, on).apply(); bridge.settingsChanged();
+            if (on && !granted(Manifest.permission.ACCESS_FINE_LOCATION)) requestPreciseLocation(this::render);
+        });
+        if (TrafficSide.isLeftHand() || prefs().getBoolean(Bridge.PREF_LEFT_HAND_ROUNDABOUTS, false))
+            prefRow(nav, R.drawable.ic_autorenew, "Clockwise roundabout symbols", "For left-hand traffic. Check them in the symbol test first.", Bridge.PREF_LEFT_HAND_ROUNDABOUTS, false);
         navRow(nav, R.drawable.ic_star, "Favourite places", String.format(Locale.getDefault(), tr("%d saved"), NavHistory.favourites(prefs()).size()), () -> saveFavouriteDialog(null));
         navRow(nav, R.drawable.ic_history, "Clear recent destinations", null, () -> { NavHistory.clearRecent(prefs()); toast("Recent destinations cleared."); render(); });
 
@@ -1036,7 +1059,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         String[][] guidance = {
             {"Gen 3: first pairing", "Open the motorcycle dashboard’s Bluetooth menu. The add-device prompt appears there for the first encrypted BLE pairing. Later reconnects can work from other dashboard screens."},
             {"Gen 2: Navigation switch", "Enable Navigation in the dashboard’s Bluetooth menu. Pair and connect the motorcycle in Android Bluetooth settings. Close the official KTM app or another dashboard companion if it holds the connection."},
-            {"Google Maps", "Turn arrows come from the notification image. English notification formatting gives the most reliable arrival time and remaining distance."},
+            {"Google Maps", "Turns are read from the Google Maps notification, including Live Updates. Keep it visible and allow Google Maps to run without battery limits, or its updates arrive late. English gives the most reliable arrival time and remaining distance."},
             {"TomTom GO", "Its navigation notification does not provide arrival time or remaining distance. Those fields stay empty or use placeholders on the motorcycle."},
             {"OsmAnd & Calimoto", "The original parser recognizes English and German maneuver phrases. In other languages some turn arrows can remain empty. Distance and road data may still be available."},
             {"Kurviger & Organic Maps", "Arrows are matched against known notification images. An unfamiliar maneuver image may have no recognized arrow. Organic Maps does not supply arrival time in its navigation notification."},
@@ -1063,6 +1086,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
             LinearLayout status = dataGroup(readings, "Connection");
             status.addView(rawLabel(tr(bridge.getState()), 20, text, true)); gap(status, 12);
             Integer signal = bridge.getSignalRssi(); dataRow(status, "Signal", signal == null ? tr("Unavailable") : signal + " dBm");
+            dataRow(status, "Display delay", value(bridge.getDisplayTiming(), tr("Unavailable")));
             dataRow(status, "Last handlebar event", value(bridge.getLastButton(), tr("None received")));
             dataRow(status, "Vehicle profile", value(bridge.getVehicleProfile(), tr("Not identified yet")));
             String telemetryStatus = bridge.getTelemetryStatus(); dataRow(status, "Telemetry status", telemetryStatus == null ? tr("Unavailable") : tr(telemetryStatus));
@@ -1095,7 +1119,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
         LinearLayout bikes = dataGroup(body, "Multiple bikes");
         LinearLayout background = dataGroup(body, "Low-power background sync");
         LinearLayout added = dataGroup(body, "New in 1.5 · all free");
-        String[] newFeatures = {"Navigate from KTMnav with favourites and recents", "Imported GPX routes", "Waze forwarding", "Faster reconnect after a dropped link", "Motorcycle silhouettes and bundled app icons"};
+        String[] newFeatures = {"Live distance countdown to every turn", "Navigate from KTMnav with favourites and recents", "Imported GPX routes", "Waze forwarding", "Faster reconnect after a dropped link", "Motorcycle silhouettes and bundled app icons"};
         for (String feature : newFeatures) { added.addView(label("• " + tr(feature), 14, text, false)); gap(added, 4); }
         LinearLayout earlier = dataGroup(body, "Since 1.3");
         String[] earlierFeatures = {"Messages on dashboard", "Calls", "Button modes & gestures", "Ride tools", "OBD-II adapter (read-only)", "Dashboard symbol test & calibration"};
@@ -1212,7 +1236,7 @@ public final class MainActivity extends Activity implements Bridge.Listener {
                 gap(parent, g == HandlebarMappings.Gesture.SINGLE ? 14 : 8); String pref = HandlebarMappings.preferenceKey(key, g);
                 if (HandlebarMappings.isReserved(key, g)) {
                     Button fixed = button("", false, () -> {}); fixed.setText(gestureName(key, g) + " · " + mappingLabel("UP".equals(key) ? HandlebarMappings.Action.CYCLE_MODE : HandlebarMappings.Action.OPEN_NAV_APP) + " (" + tr("fixed") + ")");
-                    fixed.setEnabled(false); fixed.setGravity(Gravity.START | Gravity.CENTER_VERTICAL); parent.addView(fixed, new LinearLayout.LayoutParams(-1, -2)); continue;
+                    fixed.setEnabled(false); fixed.setGravity(Gravity.START | Gravity.CENTER_VERTICAL); withIcon(fixed, mappingIcon("UP".equals(key) ? HandlebarMappings.Action.CYCLE_MODE : HandlebarMappings.Action.OPEN_NAV_APP)); parent.addView(fixed, new LinearLayout.LayoutParams(-1, -2)); continue;
                 }
                 HandlebarMappings.Action selected = HandlebarMappings.resolve(key, g, prefs().getString(pref, null));
                 Button control = button("", false, () -> {
@@ -1225,13 +1249,34 @@ public final class MainActivity extends Activity implements Bridge.Listener {
                         prefs().edit().putString(pref, actions.get(n).name()).apply(); bridge.settingsChanged(); d.dismiss(); parent.removeAllViews(); populateMappings(parent);
                     }).setNegativeButton(tr("Cancel"), null).show();
                 });
-                control.setText(gestureName(key, g) + " · " + gestureActionLabel(g, selected)); control.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                control.setText(gestureName(key, g) + " · " + gestureActionLabel(g, selected)); control.setGravity(Gravity.START | Gravity.CENTER_VERTICAL); withIcon(control, mappingIcon(sameAsTap(g, selected) ? HandlebarMappings.resolve(key, HandlebarMappings.Gesture.SINGLE, prefs().getString(HandlebarMappings.preferenceKey(key, HandlebarMappings.Gesture.SINGLE), null)) : selected));
                 parent.addView(control, new LinearLayout.LayoutParams(-1, -2));
             }
         }
     }
     private String gestureName(String key, HandlebarMappings.Gesture g) { return g == HandlebarMappings.Gesture.SINGLE ? tr(key) : tr(key) + " " + tr(g.getLabel()); }
-    private String gestureActionLabel(HandlebarMappings.Gesture g, HandlebarMappings.Action action) { return g == HandlebarMappings.Gesture.LONG && action == HandlebarMappings.Action.NONE ? tr("Same as tap") : mappingLabel(action); }
+    private String gestureActionLabel(HandlebarMappings.Gesture g, HandlebarMappings.Action action) { return sameAsTap(g, action) ? tr("Same as tap") : mappingLabel(action); }
+    private static boolean sameAsTap(HandlebarMappings.Gesture g, HandlebarMappings.Action action) { return g == HandlebarMappings.Gesture.LONG && action == HandlebarMappings.Action.NONE; }
+    private static int mappingIcon(HandlebarMappings.Action action) {
+        switch (action) {
+            case OPEN_KTMNAV: return R.drawable.ic_open_in_new;
+            case BACK: return R.drawable.ic_arrow_back;
+            case SCROLL_UP: return R.drawable.ic_keyboard_double_arrow_up;
+            case SCROLL_DOWN: return R.drawable.ic_keyboard_double_arrow_down;
+            case FOCUS_NEXT: return R.drawable.ic_arrow_forward;
+            case FOCUS_PREVIOUS: return R.drawable.ic_arrow_back;
+            case CLICK_FOCUSED: case LONG_CLICK_FOCUSED: return R.drawable.ic_touch_app;
+            case MEDIA_PLAY_PAUSE: return R.drawable.ic_play_pause;
+            case MEDIA_NEXT: return R.drawable.ic_skip_next;
+            case MEDIA_PREVIOUS: return R.drawable.ic_skip_previous;
+            case VOLUME_UP: return R.drawable.ic_volume_up;
+            case VOLUME_DOWN: return R.drawable.ic_volume_down;
+            case OPEN_NAV_APP: return R.drawable.ic_map;
+            case CYCLE_MODE: return R.drawable.ic_sync;
+            case ANSWER_CALL: case SILENCE_CALL: return R.drawable.ic_call;
+            default: return R.drawable.ic_block;
+        }
+    }
     private String mappingLabel(HandlebarMappings.Action action) {
         switch (action) {
             case NONE: return tr("No action");
@@ -1348,20 +1393,22 @@ public final class MainActivity extends Activity implements Bridge.Listener {
     void toast(String message) { Toast.makeText(this, tr(message), Toast.LENGTH_LONG).show(); }
 
     private final class DashView extends View {
-        String turn = "IDLE"; final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        DashView() { super(MainActivity.this); }
+        private static final int GLYPH = 84;
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private TurnIcon shown;
+        private Drawable glyph;
+        DashView() { super(MainActivity.this); ring.setStyle(Paint.Style.STROKE); ring.setStrokeWidth(dp(1)); ring.setColor(line); }
+        void show(TurnIcon icon) {
+            if (icon == shown) return;
+            shown = icon; glyph = turnGlyph(icon, GLYPH);
+            setContentDescription(tr("Dashboard direction: ") + TurnNames.of(MainActivity.this, icon)); invalidate();
+        }
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas); float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(dp(1)); p.setColor(line); canvas.drawCircle(cx, cy, dp(56), p);
-            for (int n = 0; n < 36; n++) { double a = Math.toRadians(n * 10 - 90); float r = dp(60); canvas.drawLine(cx + (float) Math.cos(a) * r, cy + (float) Math.sin(a) * r, cx + (float) Math.cos(a) * (r + dp(n % 3 == 0 ? 5 : 2)), cy + (float) Math.sin(a) * (r + dp(n % 3 == 0 ? 5 : 2)), p); }
-            canvas.save(); canvas.translate(cx, cy); canvas.scale(dp(1), dp(1)); p.setColor(accentIcon); p.setStrokeWidth(8); p.setStrokeCap(Paint.Cap.SQUARE); p.setStrokeJoin(Paint.Join.MITER); Path arrow = new Path(); String t = turn.toUpperCase(Locale.ROOT);
-            if (t.equals("IDLE") || t.equals("NONE") || t.equals("UNKNOWN") || t.equals("UNDEFINED")) { p.setStyle(Paint.Style.FILL); p.setColor(muted); for (int n = -1; n <= 1; n++) canvas.drawCircle(n * 18, 0, 4, p); }
-            else if (t.contains("ROUND") || t.startsWith("RAB_SECT_")) { canvas.drawArc(-22, -22, 22, 22, 80, 285, false, p); arrow.moveTo(11, -24); arrow.lineTo(22, -11); arrow.lineTo(8, -10); }
-            else if (t.equals("END")) { p.setStyle(Paint.Style.FILL); canvas.drawCircle(0, 0, 24, p); p.setColor(surface); canvas.drawRect(-12, -12, 12, 12, p); }
-            else if (t.contains("UTURN") || t.contains("U_TURN")) { arrow.moveTo(18, 30); arrow.lineTo(18, -10); arrow.cubicTo(18, -34, -18, -34, -18, -10); arrow.lineTo(-18, 9); arrow.moveTo(-30, -3); arrow.lineTo(-18, 9); arrow.lineTo(-6, -3); }
-            else if (t.contains("RIGHT") || t.contains("LEFT")) { if (t.contains("LEFT")) canvas.scale(-1, 1); arrow.moveTo(-14, 32); arrow.lineTo(-14, 0); arrow.quadTo(-14, -12, -2, -12); arrow.lineTo(27, -12); arrow.moveTo(10, -29); arrow.lineTo(27, -12); arrow.lineTo(10, 5); }
-            else { arrow.moveTo(0, 32); arrow.lineTo(0, -28); arrow.moveTo(-19, -9); arrow.lineTo(0, -28); arrow.lineTo(19, -9); }
-            canvas.drawPath(arrow, p); canvas.restore(); p.setStyle(Paint.Style.STROKE);
+            canvas.drawCircle(cx, cy, dp(56), ring);
+            for (int n = 0; n < 36; n++) { double a = Math.toRadians(n * 10 - 90); float r = dp(60), end = r + dp(n % 3 == 0 ? 5 : 2); canvas.drawLine(cx + (float) Math.cos(a) * r, cy + (float) Math.sin(a) * r, cx + (float) Math.cos(a) * end, cy + (float) Math.sin(a) * end, ring); }
+            if (glyph == null) return;
+            int half = dp(GLYPH) / 2; glyph.setBounds((int) cx - half, (int) cy - half, (int) cx + half, (int) cy + half); glyph.draw(canvas);
         }
     }
 }

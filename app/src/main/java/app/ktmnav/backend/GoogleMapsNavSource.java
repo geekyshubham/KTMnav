@@ -10,6 +10,9 @@ import android.service.notification.StatusBarNotification;
  */
 public final class GoogleMapsNavSource implements NavSource {
     public static final String PACKAGE_NAME = "com.google.android.apps.maps";
+    private static final String EXTRA_SHORT_CRITICAL_TEXT = "android.shortCriticalText";
+
+    private String guidanceKey;
 
     @Override
     public String getPackageName() {
@@ -19,59 +22,46 @@ public final class GoogleMapsNavSource implements NavSource {
     @Override
     public NavUpdate parse(Context context, StatusBarNotification sbn) {
         Notification notification = sbn.getNotification();
-        if (notification == null) {
+        if (notification == null || !Notification.CATEGORY_NAVIGATION.equals(notification.category)
+                || (notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             return null;
         }
-
-        // Navigation notifications usually have CATEGORY_NAVIGATION
-        if (!Notification.CATEGORY_NAVIGATION.equals(notification.category)) {
-            return null;
-        }
-
-        int[] arrowPixels = ArrowIcons.loadArrowPixels(context, sbn);
-        if (arrowPixels == null) {
-            return null;
-        }
-
         Bundle extras = notification.extras;
         if (extras == null) {
             return null;
         }
-
         String title = NavTexts.charSequence(extras, Notification.EXTRA_TITLE);
         String text = NavTexts.charSequence(extras, Notification.EXTRA_TEXT);
-        NavUpdate texts = parseTexts(title, text, NavTexts.charSequence(extras, Notification.EXTRA_SUB_TEXT));
-
+        String bigText = NavTexts.charSequence(extras, Notification.EXTRA_BIG_TEXT);
+        NavUpdate texts = GoogleMapsTexts.read(title, text,
+                NavTexts.charSequence(extras, Notification.EXTRA_SUB_TEXT),
+                NavTexts.charSequence(extras, EXTRA_SHORT_CRITICAL_TEXT),
+                bigText,
+                NavTexts.charSequence(extras, Notification.EXTRA_INFO_TEXT),
+                NavTexts.charSequence(extras, Notification.EXTRA_SUMMARY_TEXT));
         if (texts == null) {
             return null;
         }
+        int[] arrowPixels = ArrowIcons.loadArrowPixels(context, sbn);
+        if (arrowPixels == null && texts.getDistanceText() == null && !sbn.getKey().equals(guidanceKey)) {
+            return null;
+        }
+        guidanceKey = sbn.getKey();
+        return texts.withArrow(turnIcon(context, arrowPixels, title, text, bigText), arrowPixels);
+    }
 
-        ManeuverText.Result phrase = ManeuverText.parse(title, text, NavTexts.charSequence(extras, Notification.EXTRA_BIG_TEXT));
+    private static TurnIcon turnIcon(Context context, int[] arrowPixels, String... instructions) {
+        ManeuverText.Result phrase = ManeuverText.parse(instructions);
+        if (arrowPixels == null) {
+            return phrase != null ? RoundaboutGlyph.toRightHand(phrase.icon) : null;
+        }
         IconCalibrationStore calibration = IconCalibrationStore.get(context);
-        TurnIcon calibrated = phrase != null && phrase.exact ? null : calibration.lookup(PACKAGE_NAME, arrowPixels);
+        TurnIcon calibrated = phrase != null && phrase.exact && phrase.roundaboutExit == 0 ? null : calibration.lookup(PACKAGE_NAME, arrowPixels);
         ManeuverResolver.Resolution resolution = ManeuverResolver.resolve(phrase, calibrated,
                 () -> ManeuverClassifier.classify(context, arrowPixels));
         if (resolution.source != ManeuverResolver.Source.TEXT && resolution.source != ManeuverResolver.Source.CALIBRATION) {
             calibration.noteCapture(PACKAGE_NAME, arrowPixels, resolution.icon, resolution.source, System.currentTimeMillis());
         }
-        return texts.withArrow(RoundaboutGlyph.toRightHand(resolution.icon), arrowPixels);
-    }
-
-    static NavUpdate parseTexts(String title, String text, String subText) {
-        String cleanTitle = NavTexts.blankToNull(NavTexts.normalizeSpaces(title));
-        String cleanText = NavTexts.blankToNull(NavTexts.normalizeSpaces(text));
-
-        if (cleanTitle == null && cleanText == null) {
-            return null;
-        }
-
-        String cleanSubText = NavTexts.normalizeSpaces(subText);
-        String[] etaAndDist = parseEtaAndRemainingDistance(cleanSubText);
-
-        return new NavUpdate(cleanTitle, cleanText, etaAndDist[0], etaAndDist[1], null, null);
-    }
-
-    static String[] parseEtaAndRemainingDistance(String subText) {
-        return NavTexts.parseEtaAndRemainingDistance(subText);
+        return RoundaboutGlyph.toRightHand(resolution.icon);
     }
 }

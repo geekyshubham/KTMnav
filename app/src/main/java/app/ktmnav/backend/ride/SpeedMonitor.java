@@ -11,11 +11,16 @@ import android.os.Looper;
 import app.ktmnav.backend.AppLog;
 
 /**
- * GPS overspeed monitor; also the live speed source for the turn beeper.
+ * GPS overspeed monitor; also the live speed source for the turn beeper and the distance countdown.
  * Based on OpenDash SpeedMonitor (MIT License, Copyright (c) 2026 OpenDash contributors).
  */
 public final class SpeedMonitor implements LocationListener, TurnBeeper.SpeedSource {
     public static final String BANNER_OWNER = "overspeed";
+
+    public interface SpeedListener {
+        void onSpeed(double metresPerSecond, long elapsedRealtimeMs);
+    }
+
     private static final String TAG = "SpeedMonitor";
     private static final long INTERVAL_MS = 1000L;
     private static final int ALARM_TONE_MS = 400;
@@ -24,6 +29,7 @@ public final class SpeedMonitor implements LocationListener, TurnBeeper.SpeedSou
     private final Looper looper;
     private final RideScheduler scheduler;
     private final RideBannerSink sink;
+    private final SpeedListener listener;
     private final OverspeedLogic logic = new OverspeedLogic();
     private final Runnable staleFix = this::onStaleFix;
     private volatile Float speedKmh;
@@ -33,11 +39,12 @@ public final class SpeedMonitor implements LocationListener, TurnBeeper.SpeedSou
     private int limitKmh = RidePrefs.DEFAULT_OVERSPEED_LIMIT;
     private ToneGenerator tone;
 
-    public SpeedMonitor(Context context, Looper looper, RideScheduler scheduler, RideBannerSink sink) {
+    public SpeedMonitor(Context context, Looper looper, RideScheduler scheduler, RideBannerSink sink, SpeedListener listener) {
         this.context = context;
         this.looper = looper;
         this.scheduler = scheduler;
         this.sink = sink;
+        this.listener = listener;
     }
 
     public void configure(boolean alertsEnabled, int limitKmh) {
@@ -55,7 +62,7 @@ public final class SpeedMonitor implements LocationListener, TurnBeeper.SpeedSou
         try {
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, INTERVAL_MS, 0f, this, looper);
             running = true;
-            AppLog.i(TAG, "Speed monitor started (limit " + limitKmh + " km/h)");
+            AppLog.i(TAG, "GPS speed started" + (alertsEnabled ? " (alert above " + limitKmh + " km/h)" : ""));
             return true;
         } catch (RuntimeException e) {
             AppLog.w(TAG, "GPS updates unavailable: " + e.getMessage());
@@ -104,6 +111,7 @@ public final class SpeedMonitor implements LocationListener, TurnBeeper.SpeedSou
         if (!running) return;
         lastFixElapsedMs = android.os.SystemClock.elapsedRealtime();
         if (!location.hasSpeed()) return;
+        listener.onSpeed(location.getSpeed(), location.getElapsedRealtimeNanos() / 1_000_000L);
         float kmh = location.getSpeed() * 3.6f;
         speedKmh = kmh;
         scheduler.cancel(staleFix);

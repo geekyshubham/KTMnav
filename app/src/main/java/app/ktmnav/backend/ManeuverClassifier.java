@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -36,7 +37,8 @@ final class ManeuverClassifier {
     private static volatile String[] labels;
     private static volatile boolean unavailable;
     private static final Object LOCK = new Object();
-    private static final Map<Integer, TurnIcon> RESULT_CACHE = new ConcurrentHashMap<>();
+    private static final int MAX_CACHED_RESULTS = 512;
+    private static final Map<Integer, Optional<TurnIcon>> RESULT_CACHE = new ConcurrentHashMap<>();
 
     private ManeuverClassifier() {}
 
@@ -45,9 +47,9 @@ final class ManeuverClassifier {
             return null;
         }
         int hash = ArrowHash.of(pixels);
-        TurnIcon cached = RESULT_CACHE.get(hash);
+        Optional<TurnIcon> cached = RESULT_CACHE.get(hash);
         if (cached != null) {
-            return cached;
+            return cached.orElse(null);
         }
 
         Object model = ensureModel(context);
@@ -74,20 +76,31 @@ final class ManeuverClassifier {
                 float confidence = scores[bestIndex];
                 if (confidence < MIN_CONFIDENCE) {
                     Log.d(TAG, String.format("No confident match (best=%s @ %.2f)", currentLabels[bestIndex], confidence));
+                    remember(hash, null);
                     return null;
                 }
 
                 TurnIcon icon = labelToIcon(currentLabels[bestIndex]);
-                if (icon != null) {
-                    Log.i(TAG, String.format("Classified %s = %s (%.2f)", currentLabels[bestIndex], icon, confidence));
-                    RESULT_CACHE.put(hash, icon);
-                }
+                Log.i(TAG, String.format("Classified %s = %s (%.2f)", currentLabels[bestIndex], icon, confidence));
+                remember(hash, icon);
                 return icon;
             } catch (Throwable t) {
                 Log.w(TAG, "Maneuver inference failed", t);
             }
         }
         return null;
+    }
+
+    private static void remember(int hash, TurnIcon icon) {
+        if (RESULT_CACHE.size() >= MAX_CACHED_RESULTS) {
+            RESULT_CACHE.clear();
+        }
+        RESULT_CACHE.put(hash, Optional.ofNullable(icon));
+    }
+
+    /** Loads the model and runs it once on a blank image so the first real turn does not pay for either. */
+    static void warmUp(Context context) {
+        classify(context, new int[ArrowIcons.SAMPLE_SIZE * ArrowIcons.SAMPLE_SIZE]);
     }
 
     static TurnIcon labelToIcon(String label) {

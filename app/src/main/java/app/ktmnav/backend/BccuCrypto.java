@@ -19,6 +19,7 @@ public final class BccuCrypto {
 
     public static final BccuCrypto INSTANCE = new BccuCrypto();
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final ThreadLocal<Cipher> CIPHER = ThreadLocal.withInitial(BccuCrypto::newCipher);
 
     public static final class KeyPair {
         public final byte[] iv;
@@ -33,8 +34,16 @@ public final class BccuCrypto {
     private BccuCrypto() {
     }
 
+    private static Cipher newCipher() {
+        try {
+            return Cipher.getInstance("AES/CBC/NoPadding");
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("AES/CBC is not available", e);
+        }
+    }
+
     public byte[] aes(byte[] input, byte[] key, byte[] iv, boolean encrypt) throws GeneralSecurityException {
-        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+        Cipher cipher = CIPHER.get();
         cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE,
                 new SecretKeySpec(key, "AES"),
                 new IvParameterSpec(iv));

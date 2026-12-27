@@ -28,8 +28,6 @@ public final class KurvigerArrows {
         BY_HASH.put(-699449148, TurnIcon.RAB_SECT_3_RH);
         BY_HASH.put(-381065572, TurnIcon.RAB_SECT_13_RH);
         BY_HASH.put(1464775721, TurnIcon.RAB_SECT_16_RH);
-        BY_HASH.put(-117021572, RoundaboutGlyph.rightHandForExit(2));
-        BY_HASH.put(-1707729307, RoundaboutGlyph.rightHandForExit(3));
         BY_HASH.put(66608485, TurnIcon.END);
 
         NON_GUIDANCE.put(162366997, Boolean.TRUE);
@@ -39,7 +37,8 @@ public final class KurvigerArrows {
     }
 
     public static TurnIcon lookup(int hash) {
-        return BY_HASH.get(hash);
+        TurnIcon known = BY_HASH.get(hash);
+        return known != null ? known : OrganicMapsArrows.lookupExit(hash);
     }
 
     public static boolean isNonGuidance(int hash) {

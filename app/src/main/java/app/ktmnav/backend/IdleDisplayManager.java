@@ -27,6 +27,7 @@ public final class IdleDisplayManager implements NowPlayingSource.Listener {
     private final Context appContext;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final NowPlayingSource nowPlayingSource;
+    private final Bridge bridge;
 
     private boolean navActive;
     private boolean showingIdle;
@@ -39,130 +40,147 @@ public final class IdleDisplayManager implements NowPlayingSource.Listener {
         }
     };
 
-    public IdleDisplayManager(Context context) {
+    /** Shares the Bridge's lock: both call each other, from the main and the guidance thread. */
+    IdleDisplayManager(Context context, Bridge bridge) {
         this.appContext = context.getApplicationContext();
+        this.bridge = bridge;
         this.nowPlayingSource = new NowPlayingSource(appContext, this);
-        // Do NOT call applySettings() here: Bridge constructor must finish assigning its singleton instance first.
     }
 
     private SharedPreferences prefs() {
         return appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    public synchronized void onNavGuidance(NavUpdate update) {
-        navActive = true;
-        showingIdle = false;
-        handler.removeCallbacks(drawIdleRunnable);
-
-        Bridge bridge = Bridge.get(appContext);
-        bridge.sendGuidanceToBike(
-                update.getDistanceText(),
-                update.getRoadText(),
-                update.getEtaText() != null ? update.getEtaText() : ETA_PLACEHOLDER,
-                update.getRemainingDistanceText() != null ? update.getRemainingDistanceText() : REMAINING_PLACEHOLDER,
-                update.getTurnIcon()
-        );
-    }
-
-    public synchronized void onNavEnded() {
-        navActive = false;
-        showingIdle = false;
-        handler.removeCallbacks(drawIdleRunnable);
-
-        Bridge bridge = Bridge.get(appContext);
-        bridge.clearBikeGuidance();
-
-        scheduleIdleDraw();
-    }
-
-    public synchronized void onConnectionStateChanged(ConnectionState state) {
-        if (state != ConnectionState.CONNECTED) {
+    public void onNavGuidance(NavUpdate update) {
+        synchronized (bridge) {
+            navActive = true;
             showingIdle = false;
             handler.removeCallbacks(drawIdleRunnable);
-            nowPlayingSource.stop();
-        } else {
-            applySettings();
+
+            bridge.sendGuidanceToBike(
+                    update.getDistanceText(),
+                    update.getRoadText(),
+                    update.getEtaText() != null ? update.getEtaText() : ETA_PLACEHOLDER,
+                    update.getRemainingDistanceText() != null ? update.getRemainingDistanceText() : REMAINING_PLACEHOLDER,
+                    update.getTurnIcon()
+            );
         }
     }
 
-    public synchronized void applySettings() {
-        String mode = prefs().getString("idle_mode", "NONE");
-        if ("MEDIA".equalsIgnoreCase(mode)) {
-            nowPlayingSource.start();
-        } else {
-            nowPlayingSource.stop();
-            currentMedia = null;
-        }
-
-        if ("NONE".equalsIgnoreCase(mode)) {
+    public void onNavEnded() {
+        synchronized (bridge) {
+            navActive = false;
+            showingIdle = false;
             handler.removeCallbacks(drawIdleRunnable);
-            if (showingIdle) {
+
+            bridge.clearBikeGuidance();
+
+            scheduleIdleDraw();
+        }
+    }
+
+    public void onConnectionStateChanged(ConnectionState state) {
+        synchronized (bridge) {
+            if (state != ConnectionState.CONNECTED) {
                 showingIdle = false;
-                // Switching to NONE clears any prior idle display without erasing an active real route
-                if (!navActive && Bridge.get(appContext).isConnected()) {
-                    Bridge.get(appContext).clearBikeGuidance();
+                handler.removeCallbacks(drawIdleRunnable);
+                nowPlayingSource.stop();
+            } else {
+                applySettings();
+            }
+        }
+    }
+
+    public void applySettings() {
+        synchronized (bridge) {
+            String mode = prefs().getString("idle_mode", "NONE");
+            if ("MEDIA".equalsIgnoreCase(mode)) {
+                nowPlayingSource.start();
+            } else {
+                nowPlayingSource.stop();
+                currentMedia = null;
+            }
+
+            if ("NONE".equalsIgnoreCase(mode)) {
+                handler.removeCallbacks(drawIdleRunnable);
+                if (showingIdle) {
+                    showingIdle = false;
+                    // Switching to NONE clears any prior idle display without erasing an active real route
+                    if (!navActive && bridge.isConnected()) {
+                        bridge.clearBikeGuidance();
+                    }
+                }
+                return;
+            }
+
+            if (!navActive && bridge.isConnected()) {
+                if (showingIdle) {
+                    drawIdleNow();
+                } else {
+                    scheduleIdleDraw();
                 }
             }
-            return;
-        }
-
-        if (!navActive && Bridge.get(appContext).isConnected()) {
-            if (showingIdle) {
-                drawIdleNow();
-            } else {
-                scheduleIdleDraw();
-            }
         }
     }
 
-    public synchronized String getCurrentMediaText() {
-        return currentMedia != null ? currentMedia.toDashText() : null;
+    public String getCurrentMediaText() {
+        synchronized (bridge) {
+            return currentMedia != null ? currentMedia.toDashText() : null;
+        }
     }
 
-    public synchronized NowPlaying getCurrentMedia() {
-        return currentMedia;
+    public NowPlaying getCurrentMedia() {
+        synchronized (bridge) {
+            return currentMedia;
+        }
     }
 
     public NowPlayingSource getNowPlayingSource() {
         return nowPlayingSource;
     }
 
-    public synchronized boolean isNavActive() {
-        return navActive;
+    public boolean isNavActive() {
+        synchronized (bridge) {
+            return navActive;
+        }
     }
 
-    public synchronized boolean isShowingIdle() {
-        return showingIdle;
+    public boolean isShowingIdle() {
+        synchronized (bridge) {
+            return showingIdle;
+        }
     }
 
     @Override
-    public synchronized void onNowPlayingChanged(NowPlaying nowPlaying) {
-        this.currentMedia = nowPlaying;
-        Bridge.get(appContext).notifyChanged();
+    public void onNowPlayingChanged(NowPlaying nowPlaying) {
+        synchronized (bridge) {
+            this.currentMedia = nowPlaying;
+            bridge.notifyChanged();
 
-        if (navActive) {
-            return;
-        }
-
-        String mode = prefs().getString("idle_mode", "NONE");
-        if (!"MEDIA".equalsIgnoreCase(mode)) {
-            return;
-        }
-
-        if (nowPlaying == null || nowPlaying.toDashText().isEmpty()) {
-            handler.removeCallbacks(drawIdleRunnable);
-            if (showingIdle) {
-                showingIdle = false;
-                Bridge.get(appContext).clearBikeGuidance();
+            if (navActive) {
+                return;
             }
-            return;
-        }
 
-        if (showingIdle) {
-            Bridge.get(appContext).sendGuidanceToBike(null, nowPlaying.toDashText(), IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
-        } else {
-            Bridge.get(appContext).clearBikeGuidance();
-            scheduleIdleDraw();
+            String mode = prefs().getString("idle_mode", "NONE");
+            if (!"MEDIA".equalsIgnoreCase(mode)) {
+                return;
+            }
+
+            if (nowPlaying == null || nowPlaying.toDashText().isEmpty()) {
+                handler.removeCallbacks(drawIdleRunnable);
+                if (showingIdle) {
+                    showingIdle = false;
+                    bridge.clearBikeGuidance();
+                }
+                return;
+            }
+
+            if (showingIdle) {
+                bridge.sendGuidanceToBike(null, nowPlaying.toDashText(), IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
+            } else {
+                bridge.clearBikeGuidance();
+                scheduleIdleDraw();
+            }
         }
     }
 
@@ -185,40 +203,41 @@ public final class IdleDisplayManager implements NowPlayingSource.Listener {
         }
     }
 
-    private synchronized void drawIdleNow() {
-        if (navActive || !Bridge.get(appContext).isConnected()) {
-            return;
-        }
+    private void drawIdleNow() {
+        synchronized (bridge) {
+            if (navActive || !bridge.isConnected()) {
+                return;
+            }
 
-        String mode = prefs().getString("idle_mode", "NONE");
-        Bridge bridge = Bridge.get(appContext);
+            String mode = prefs().getString("idle_mode", "NONE");
 
-        if ("CLOCK".equalsIgnoreCase(mode)) {
-            String time = new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date());
-            String date = new SimpleDateFormat("EEE, d MMM", Locale.ROOT).format(new Date());
-            bridge.sendGuidanceToBike(null, time, IDLE_ETA_LABEL, date, TurnIcon.UNDEFINED);
-            showingIdle = true;
-            // Refresh clock every 10 seconds while idle
-            handler.removeCallbacks(drawIdleRunnable);
-            handler.postDelayed(drawIdleRunnable, 10000L);
-        } else if ("MEDIA".equalsIgnoreCase(mode)) {
-            if (currentMedia != null && !currentMedia.toDashText().isEmpty()) {
-                bridge.sendGuidanceToBike(null, currentMedia.toDashText(), IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
+            if ("CLOCK".equalsIgnoreCase(mode)) {
+                String time = new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date());
+                String date = new SimpleDateFormat("EEE, d MMM", Locale.ROOT).format(new Date());
+                bridge.sendGuidanceToBike(null, time, IDLE_ETA_LABEL, date, TurnIcon.UNDEFINED);
+                showingIdle = true;
+                // Refresh clock every 10 seconds while idle
+                handler.removeCallbacks(drawIdleRunnable);
+                handler.postDelayed(drawIdleRunnable, 10000L);
+            } else if ("MEDIA".equalsIgnoreCase(mode)) {
+                if (currentMedia != null && !currentMedia.toDashText().isEmpty()) {
+                    bridge.sendGuidanceToBike(null, currentMedia.toDashText(), IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
+                    showingIdle = true;
+                } else {
+                    showingIdle = false;
+                    bridge.clearBikeGuidance();
+                }
+            } else if ("CUSTOM".equalsIgnoreCase(mode)) {
+                String custom = prefs().getString("custom_text", "KTMnav");
+                if (custom.trim().isEmpty()) {
+                    custom = "KTMnav";
+                }
+                bridge.sendGuidanceToBike(null, custom, IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
                 showingIdle = true;
             } else {
                 showingIdle = false;
                 bridge.clearBikeGuidance();
             }
-        } else if ("CUSTOM".equalsIgnoreCase(mode)) {
-            String custom = prefs().getString("custom_text", "KTMnav");
-            if (custom.trim().isEmpty()) {
-                custom = "KTMnav";
-            }
-            bridge.sendGuidanceToBike(null, custom, IDLE_ETA_LABEL, null, TurnIcon.UNDEFINED);
-            showingIdle = true;
-        } else {
-            showingIdle = false;
-            bridge.clearBikeGuidance();
         }
     }
 }

@@ -145,11 +145,11 @@ public class ManeuverTextTest {
 
     @Test
     public void testLeftHandTrafficCountries() {
-        Assert.assertTrue(ManeuverText.isLeftHandTraffic("IN"));
-        Assert.assertTrue(ManeuverText.isLeftHandTraffic("gb"));
-        Assert.assertFalse(ManeuverText.isLeftHandTraffic("DE"));
-        Assert.assertFalse(ManeuverText.isLeftHandTraffic(""));
-        Assert.assertFalse(ManeuverText.isLeftHandTraffic(null));
+        Assert.assertTrue(TrafficSide.leftHand("IN"));
+        Assert.assertTrue(TrafficSide.leftHand("gb"));
+        Assert.assertFalse(TrafficSide.leftHand("DE"));
+        Assert.assertFalse(TrafficSide.leftHand(""));
+        Assert.assertFalse(TrafficSide.leftHand((String) null));
     }
 
     private static void assertWeak(String phrase, boolean lht, TurnIcon expected) {
@@ -157,5 +157,56 @@ public class ManeuverTextTest {
         Assert.assertNotNull("No result for: " + phrase, r);
         Assert.assertEquals("Icon for: " + phrase, expected, r.icon);
         Assert.assertFalse("Expected weak for: " + phrase, r.exact);
+    }
+
+    @Test
+    public void theMobileNetworkDecidesTheTrafficSideBeforeThePhoneLanguage() {
+        Assert.assertTrue(TrafficSide.leftHand("in", "", "US"));
+        Assert.assertTrue(TrafficSide.leftHand("", "in", "US"));
+        Assert.assertFalse(TrafficSide.leftHand("fr", "gb", "GB"));
+    }
+
+    @Test
+    public void numberedExitsFollowTheTrafficSide() {
+        String first = "At the roundabout, take the 1st exit onto Lake Road";
+        Assert.assertEquals(TurnIcon.RAB_SECT_12_RH, ManeuverText.parse(true, first).icon);
+        Assert.assertEquals(TurnIcon.RAB_SECT_4_RH, ManeuverText.parse(false, first).icon);
+    }
+
+    @Test
+    public void portuguese() {
+        String[][] vectors = {
+                {"Vire à direita na Rua do Lago", "QUITE_RIGHT"}, {"Vire à esquerda", "QUITE_LEFT"},
+                {"Vire levemente à direita", "LIGHT_RIGHT"}, {"Curva acentuada à esquerda", "HEAVY_LEFT"},
+                {"Mantenha-se à direita na bifurcação", "KEEP_RIGHT"}, {"Siga em frente", "GO_STRAIGHT"},
+                {"Na rotatória, pegue a 2ª saída", "RAB_SECT_8_RH"}, {"Na rotunda, saia na 3ª saída", "RAB_SECT_12_RH"},
+                {"Na rotatória, pegue a primeira saída para a Rua Um", "RAB_SECT_4_RH"},
+                {"Pegue a saída à direita", "LEAVE_HIGHWAY_RIGHT_LANE"}, {"Você chegou ao seu destino", "END"}};
+        for (String[] v : vectors) {
+            ManeuverText.Result r = ManeuverText.parse(false, v[0]);
+            Assert.assertNotNull(v[0], r);
+            Assert.assertEquals(v[0], TurnIcon.valueOf(v[1]), r.icon);
+        }
+        Assert.assertEquals(TurnIcon.UTURN_LEFT, ManeuverText.parse(false, "Faça o retorno").icon);
+    }
+
+    @Test
+    public void ferriesNeedAnInstructionNotJustARoadName() {
+        Assert.assertEquals(TurnIcon.FERRY, ManeuverText.parse(false, "Take the Dover – Calais ferry").icon);
+        Assert.assertEquals(TurnIcon.FERRY, ManeuverText.parse(false, "Nehmen Sie die Fähre").icon);
+        Assert.assertNull(ManeuverText.parse(false, "Ferry Road"));
+        Assert.assertEquals(TurnIcon.QUITE_LEFT, ManeuverText.parse(false, "Turn left onto Ferry Road").icon);
+        Assert.assertNotEquals(TurnIcon.FERRY, ManeuverText.parse(false, "Fahre geradeaus").icon);
+    }
+
+    @Test
+    public void thePictureBeatsAnEstimatedExitDirectionButNothingElse() {
+        ManeuverText.Result exit = ManeuverText.parse(true, "At the roundabout, take the 2nd exit");
+        ManeuverText.Result left = ManeuverText.parse(true, "Turn left");
+        Assert.assertEquals(TurnIcon.RAB_SECT_10_RH, ManeuverResolver.resolve(exit, null, () -> TurnIcon.RAB_SECT_10_RH).icon);
+        Assert.assertEquals(TurnIcon.RAB_SECT_8_RH, ManeuverResolver.resolve(exit, null, () -> TurnIcon.QUITE_LEFT).icon);
+        Assert.assertEquals(TurnIcon.RAB_SECT_8_RH, ManeuverResolver.resolve(exit, null, () -> null).icon);
+        Assert.assertEquals(TurnIcon.RAB_SECT_6_RH, ManeuverResolver.resolve(exit, TurnIcon.RAB_SECT_6_RH, () -> TurnIcon.RAB_SECT_10_RH).icon);
+        Assert.assertEquals(TurnIcon.QUITE_LEFT, ManeuverResolver.resolve(left, null, () -> TurnIcon.QUITE_RIGHT).icon);
     }
 }

@@ -101,6 +101,7 @@ public class DashboardFeatures {
     private boolean bannerTestActive;
 
     private Boolean marqueeEnabledOverride;
+    private volatile boolean pollingPaused;
 
     private LongSupplier wallClock = System::currentTimeMillis;
     private LongSupplier uptimeClock = SystemClock::uptimeMillis;
@@ -135,7 +136,9 @@ public class DashboardFeatures {
                 if (!authenticated || !prpcAvailable) {
                     return;
                 }
-                pollValues();
+                if (!pollingPaused) {
+                    pollValues();
+                }
                 valuePollToken = scheduler.schedule(this, VALUE_POLL_INTERVAL_MS);
             }
         }
@@ -148,7 +151,9 @@ public class DashboardFeatures {
                 if (!authenticated) {
                     return;
                 }
-                transport.requestRssi();
+                if (!pollingPaused) {
+                    transport.requestRssi();
+                }
                 rssiToken = scheduler.schedule(this, RSSI_POLL_INTERVAL_MS);
             }
         }
@@ -215,6 +220,11 @@ public class DashboardFeatures {
 
     public synchronized void setMarqueeEnabled(boolean enabled) {
         this.marqueeEnabledOverride = enabled;
+    }
+
+    /** Keeps the radio free for guidance; streamed telemetry still arrives. */
+    public void setPollingPaused(boolean paused) {
+        this.pollingPaused = paused;
     }
 
     public void settingsChanged() {

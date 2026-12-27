@@ -8,10 +8,13 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -27,6 +30,9 @@ public final class Gen2RfcommTransport implements BikeLink {
 
     private static final String TAG = "Gen2Rfcomm";
     private static final long MAX_RETRY_DELAY_MS = 10000L;
+    private static final long FRAME_REFRESH_MS = 2500L;
+    /** Countdown-only frames keep this distance so a slow Gen 2 cluster never builds up a backlog. */
+    private static final long COUNTDOWN_FRAME_GAP_MS = 400L;
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -59,6 +65,21 @@ public final class Gen2RfcommTransport implements BikeLink {
     private String currentEta;
     private String currentDist2Target;
     private String currentBanner;
+    private String lastFrameContent;
+    private String lastFrameTurn;
+    private long lastFrameAtMs;
+    private final AtomicReference<Runnable> latestGuidance = new AtomicReference<>();
+    private final Runnable applyLatestGuidance = () -> {
+        Runnable latest = latestGuidance.getAndSet(null);
+        if (latest != null && !isShutdown) {
+            latest.run();
+        }
+    };
+    private final Runnable sendDeferredFrame = () -> {
+        if (guidanceActive) {
+            sendCurrentGuidance(false);
+        }
+    };
 
     private final DashBannerArbiter bannerArbiter = new DashBannerArbiter(new DashBannerArbiter.Scheduler() {
         @Override
@@ -264,7 +285,7 @@ public final class Gen2RfcommTransport implements BikeLink {
             writeFrame(Gen2Frames.frame(Gen2Frames.restore(msgId++)));
 
             if (guidanceActive) {
-                sendCurrentGuidance();
+                sendCurrentGuidance(true);
             }
 
             startReaderThread(s, gen);
@@ -353,41 +374,36 @@ public final class Gen2RfcommTransport implements BikeLink {
         }
     }
 
+    /** Every frame repaints the whole screen, so only the newest guidance is worth sending. */
     @Override
-    public void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText) {
-        if (workerHandler == null || isShutdown) return;
-        workerHandler.post(() -> {
-            if (isShutdown) return;
+    public void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText, TurnIcon icon) {
+        postLatest(() -> {
             guidanceActive = true;
             if (distanceText != null) {
                 String[] split = Gen2Frames.splitDistance(distanceText);
-                if (split != null && split.length >= 2) {
-                    currentDist = split[0];
-                    currentDistUnit = split[1];
-                }
+                currentDist = blankToNull(split[0]);
+                currentDistUnit = split[1];
             }
-            if (roadText != null) {
-                currentRoad = roadText;
-            }
-            if (etaText != null) {
-                currentEta = etaText;
-            }
-            if (remainingDistanceText != null) {
-                currentDist2Target = remainingDistanceText;
-            }
-            sendCurrentGuidance();
+            currentRoad = roadText != null ? blankToNull(roadText) : currentRoad;
+            currentEta = etaText != null ? blankToNull(etaText) : currentEta;
+            currentDist2Target = remainingDistanceText != null ? blankToNull(remainingDistanceText) : currentDist2Target;
+            currentIconName = icon != null ? Gen2Icons.gen2Name(icon) : currentIconName;
+            sendCurrentGuidance(false);
         });
     }
 
-    @Override
-    public void sendTurnIcon(TurnIcon icon) {
-        if (workerHandler == null || isShutdown) return;
-        workerHandler.post(() -> {
-            if (isShutdown) return;
-            guidanceActive = true;
-            currentIconName = Gen2Icons.gen2Name(icon);
-            sendCurrentGuidance();
-        });
+    private void postLatest(Runnable update) {
+        Handler h = workerHandler;
+        if (h == null || isShutdown) {
+            return;
+        }
+        latestGuidance.set(update);
+        h.removeCallbacks(applyLatestGuidance);
+        h.post(applyLatestGuidance);
+    }
+
+    private static String blankToNull(String text) {
+        return text.trim().isEmpty() ? null : text;
     }
 
     @Override
@@ -429,10 +445,10 @@ public final class Gen2RfcommTransport implements BikeLink {
 
     @Override
     public void clearGuidance() {
-        if (workerHandler == null || isShutdown) return;
-        workerHandler.post(() -> {
-            if (isShutdown) return;
+        postLatest(() -> {
             guidanceActive = false;
+            lastFrameContent = null;
+            lastFrameTurn = null;
             currentRoad = null;
             currentDist = null;
             currentDistUnit = null;
@@ -451,7 +467,23 @@ public final class Gen2RfcommTransport implements BikeLink {
         });
     }
 
-    private void sendCurrentGuidance() {
+    private void sendCurrentGuidance(boolean always) {
+        String turn = currentRoad + "|" + currentIconName + "|" + currentBanner;
+        String content = turn + "|" + currentDist + "|" + currentDistUnit + "|" + currentEta + "|" + currentDist2Target;
+        long now = SystemClock.elapsedRealtime();
+        long sinceLast = now - lastFrameAtMs;
+        if (!always && Objects.equals(content, lastFrameContent) && sinceLast < FRAME_REFRESH_MS) {
+            return;
+        }
+        Handler h = workerHandler;
+        if (!always && h != null && Objects.equals(turn, lastFrameTurn) && sinceLast < COUNTDOWN_FRAME_GAP_MS) {
+            h.removeCallbacks(sendDeferredFrame);
+            h.postDelayed(sendDeferredFrame, COUNTDOWN_FRAME_GAP_MS - sinceLast);
+            return;
+        }
+        lastFrameTurn = turn;
+        lastFrameContent = content;
+        lastFrameAtMs = now;
         try {
             JSONObject obj = Gen2Frames.guidance(msgId++, currentRoad, currentDist, currentDistUnit,
                     currentIconName, currentEta, currentDist2Target, null, currentBanner);

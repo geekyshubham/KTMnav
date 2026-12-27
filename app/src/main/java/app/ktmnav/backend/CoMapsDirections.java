@@ -19,7 +19,7 @@ public final class CoMapsDirections {
             case "U_TURN_LEFT":
                 return TurnIcon.UTURN_LEFT;
             case "ENTER_ROUND_ABOUT":
-                return RoundaboutGlyph.rightHandForExit(exitNum);
+                return RoundaboutGlyph.forExit(exitNum);
             case "TURN_SHARP_RIGHT":
                 return TurnIcon.HEAVY_RIGHT;
             case "START_AT_THE_END_OF_STREET":

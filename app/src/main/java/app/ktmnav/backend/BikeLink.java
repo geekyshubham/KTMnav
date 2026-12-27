@@ -21,9 +21,7 @@ public interface BikeLink {
 
     void disconnect();
 
-    void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText);
-
-    void sendTurnIcon(TurnIcon icon);
+    void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText, TurnIcon icon);
 
     void sendNotification(String text, BccuProtocol.NotificationIcon icon);
 

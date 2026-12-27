@@ -3,17 +3,19 @@ package app.ktmnav.backend;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Maps navigation instruction phrases (EN, DE, FR, ES, IT, NL, Hindi) to dash turn icons before any bitmap lookup.
+ * Maps navigation instruction phrases (EN, DE, FR, ES, IT, NL, PT, Hindi) to dash turn icons before any bitmap lookup.
  * Text-first ordering follows OpenDash KTM-Nav-GEN3 TurnIconHeuristic (MIT).
  */
 public final class ManeuverText {
@@ -40,50 +42,54 @@ public final class ManeuverText {
     private static final Pattern COMBINING = Pattern.compile("[\\u0300-\\u036f]");
     private static final Pattern TOKEN = Pattern.compile("[\\p{L}\\p{M}\\p{N}]+");
 
-    private static final Set<String> LEFT = words("left", "links", "linksaf", "gauche", "izquierda", "sinistra",
+    private static final Set<String> LEFT = words("left", "links", "linksaf", "gauche", "izquierda", "sinistra", "esquerda",
             "baayen", "bayen", "baen", "baye", "baayein", "बाएँ", "बाएं", "बायें", "बाईं");
-    private static final Set<String> RIGHT = words("right", "rechts", "rechtsaf", "droite", "derecha", "destra",
+    private static final Set<String> RIGHT = words("right", "rechts", "rechtsaf", "droite", "derecha", "destra", "direita",
             "daayen", "dayen", "daen", "daye", "daayein", "दाएँ", "दाएं", "दायें", "दाईं");
     private static final Set<String> DEVANAGARI_SIDES = words("बाएँ", "बाएं", "बायें", "बाईं", "दाएँ", "दाएं", "दायें", "दाईं");
 
     private static final String[] THEN = phrases("then", "dann", "danach", "puis", "ensuite", "luego", "despues",
-            "poi", "quindi", "daarna", "dan", "phir", "फिर");
+            "poi", "quindi", "daarna", "dan", "depois", "entao", "phir", "फिर");
     private static final String[] DESTINATION = phrases("destination", "arrive", "arrived", "arriving", "arrival",
             "ziel", "zielort", "erreicht", "arrivee", "arrivez", "destino", "llegado", "llegada",
-            "arrivato", "arrivata", "arrivo", "destinazione", "bestemming", "aangekomen", "manzil", "gantavya",
+            "arrivato", "arrivata", "arrivo", "destinazione", "bestemming", "aangekomen", "chegou", "chegada", "manzil", "gantavya",
             "मंज़िल", "मंजिल", "गंतव्य");
     private static final String[] UTURN = phrases("u turn", "uturn", "make a u", "wenden", "wende", "demi tour",
-            "cambio de sentido", "media vuelta", "inversione", "inversione a u", "keer om", "omkeren", "keren",
+            "cambio de sentido", "media vuelta", "inversione", "inversione a u", "keer om", "omkeren", "keren", "faca o retorno", "faca um retorno", "inversao de marcha", "meia volta",
             "यू टर्न", "यूटर्न", "u टर्न");
     private static final String[] ROUNDABOUT = phrases("roundabout", "rotary", "traffic circle", "kreisverkehr",
-            "kreisel", "rond point", "giratoire", "rotonde", "rotonda", "glorieta", "rotatoria", "gol chakkar",
+            "kreisel", "rond point", "giratoire", "rotonde", "rotonda", "glorieta", "rotatoria", "rotunda", "gol chakkar",
             "golchakkar", "गोल चक्कर", "गोलचक्कर");
     private static final String[] SHARP = phrases("sharp", "sharply", "hard", "scharf", "fortement", "serre",
-            "bruscamente", "cerrada", "decisamente", "stretta", "nettamente", "scherp", "tez", "tezi", "teekha",
+            "bruscamente", "cerrada", "decisamente", "stretta", "nettamente", "scherp", "acentuada", "acentuadamente", "fechada", "tez", "tezi", "teekha",
             "तेज़", "तेज", "तीव्र", "तीखा", "तीखे");
     private static final String[] SLIGHT = phrases("slight", "slightly", "bear", "soft", "leicht", "halb",
-            "legerement", "ligeramente", "leggermente", "licht", "lichtjes", "flauw", "flauwe", "thoda", "thoda sa",
+            "legerement", "ligeramente", "leggermente", "licht", "lichtjes", "flauw", "flauwe", "ligeira", "ligeiramente", "levemente", "suave", "suavemente", "thoda", "thoda sa",
             "halka", "थोड़ा", "थोड़ी", "हल्का", "हल्के");
     private static final String[] KEEP = phrases("keep", "stay", "halten", "halte", "bleiben", "serrez", "restez",
-            "gardez", "mantente", "mantengase", "mantenga", "mantener", "mantieni", "tieni", "resta", "houd", "blijf",
+            "gardez", "mantente", "mantengase", "mantenga", "mantener", "mantieni", "tieni", "resta", "houd", "blijf", "mantenha", "permaneca", "fique",
             "rahen", "rahein", "rahe", "रहें", "रहे", "रहिए");
     private static final String[] MIDDLE = phrases("middle", "center", "centre", "mitte", "mittleren", "mittlere",
-            "milieu", "centro", "central", "centrale", "midden", "middelste", "beech", "बीच");
+            "milieu", "centro", "central", "centrale", "midden", "middelste", "meio", "beech", "बीच");
     private static final String[] MERGE = phrases("merge", "merging", "einfadeln", "auffahren", "rejoignez",
             "rejoindre", "inserez", "insertion", "incorporate", "incorporese", "incorporarse", "immettiti",
-            "immettersi", "voeg in", "invoegen", "मर्ज");
+            "immettersi", "voeg in", "invoegen", "incorpore", "मर्ज");
     private static final String[] EXIT_NOUNS = phrases("exit", "ausfahrt", "abfahrt", "sortie", "salida", "uscita",
-            "afslag", "afrit", "nikas", "निकास", "एग्जिट", "एग्ज़िट", "एक्जिट");
+            "afslag", "afrit", "saida", "nikas", "निकास", "एग्जिट", "एग्ज़िट", "एक्जिट");
     private static final String[] RAMP = phrases("exit", "ramp", "off ramp", "slip road", "ausfahrt", "abfahrt",
-            "sortie", "bretelle", "salida", "rampa", "uscita", "svincolo", "afrit", "afslag", "nikas", "निकास",
+            "sortie", "bretelle", "salida", "rampa", "uscita", "svincolo", "afrit", "afslag", "saida", "alca de acesso", "nikas", "निकास",
             "रैंप", "एग्जिट", "एग्ज़िट");
     private static final String[] TURN = phrases("turn", "turning", "abbiegen", "biegen", "tournez", "tourner",
             "tourne", "gira", "gire", "girar", "svolta", "svoltare", "svolti", "sla", "slaan", "afslaan", "linksaf",
-            "rechtsaf", "mudein", "mude", "muden", "mudiye", "mudiyega", "मुड़ें", "मुड़े", "मुड़िए", "मुड़");
+            "rechtsaf", "vire", "virar", "curva", "mudein", "mude", "muden", "mudiye", "mudiyega", "मुड़ें", "मुड़े", "मुड़िए", "मुड़");
     private static final String[] STRAIGHT = phrases("straight", "continue", "continuing", "proceed", "head",
             "geradeaus", "weiter", "weiterfahren", "tout droit", "continuez", "continuer", "recto", "derecho",
             "sigue", "siga", "continua", "dritto", "diritto", "prosegui", "proseguire", "rechtdoor", "ga verder",
-            "rijd verder", "seedha", "sidha", "seedhe", "सीधे", "सीधा", "aage");
+            "rijd verder", "em frente", "prossiga", "seguir", "seedha", "sidha", "seedhe", "सीधे", "सीधा", "aage");
+    private static final String[] FERRY = phrases("ferry", "autofahre", "die fahre", "traghetto", "transbordador",
+            "veerboot", "veerpont", "balsa", "फेरी");
+    private static final String[] TAKE = phrases("take", "board", "nehmen", "nimm", "prenez", "prendre", "toma", "tome",
+            "prendi", "prendere", "neem", "pegue", "apanhe", "लें");
     private static final Set<String> HARD_CONNECTORS = words("onto", "toward", "towards", "into");
     private static final Set<String> CONNECTORS = words("onto", "toward", "towards", "into", "auf", "richtung",
             "vers", "sur", "hacia", "verso", "naar", "richting");
@@ -96,9 +102,9 @@ public final class ManeuverText {
 
     static {
         String[][] table = {
-                {"1", "first", "erste", "ersten", "premiere", "primera", "primer", "prima", "primo", "eerste", "pehla", "pehli", "pahla", "पहला", "पहले", "पहली"},
+                {"1", "first", "erste", "ersten", "premiere", "primera", "primer", "prima", "primo", "primeira", "primeiro", "eerste", "pehla", "pehli", "pahla", "पहला", "पहले", "पहली"},
                 {"2", "second", "zweite", "zweiten", "deuxieme", "seconde", "segunda", "segundo", "seconda", "secondo", "tweede", "doosra", "doosri", "dusra", "दूसरा", "दूसरे", "दूसरी"},
-                {"3", "third", "dritte", "dritten", "troisieme", "tercera", "tercer", "terza", "terzo", "derde", "teesra", "teesri", "tisra", "तीसरा", "तीसरे", "तीसरी"},
+                {"3", "third", "dritte", "dritten", "troisieme", "tercera", "tercer", "terza", "terzo", "terceira", "terceiro", "derde", "teesra", "teesri", "tisra", "तीसरा", "तीसरे", "तीसरी"},
                 {"4", "fourth", "vierte", "vierten", "quatrieme", "cuarta", "cuarto", "quarta", "quarto", "vierde", "chautha", "chauthi", "चौथा", "चौथे", "चौथी"},
                 {"5", "fifth", "funfte", "funften", "cinquieme", "quinta", "quinto", "vijfde", "paanchva", "पांचवां", "पाँचवें", "पांचवें"},
                 {"6", "sixth", "sechste", "sechsten", "sixieme", "sexta", "sexto", "sesta", "sesto", "zesde", "छठा", "छठे"},
@@ -132,7 +138,7 @@ public final class ManeuverText {
     }
 
     public static Result parse(String... fields) {
-        return parse(defaultLeftHandTraffic(), fields);
+        return parse(TrafficSide.isLeftHand(), fields);
     }
 
     public static Result parse(boolean leftHandTraffic, String... fields) {
@@ -155,10 +161,30 @@ public final class ManeuverText {
         return weak;
     }
 
+    private static final int MEMO_SIZE = 64;
+    private static final Map<String, Optional<Result>> MEMO = Collections.synchronizedMap(
+            new LinkedHashMap<String, Optional<Result>>(MEMO_SIZE, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Optional<Result>> eldest) {
+                    return size() > MEMO_SIZE;
+                }
+            });
+
+    /** Navigation apps repeat the same instruction with every distance update, so results are remembered. */
     static Result parseField(String field, boolean leftHandTraffic) {
         if (field == null || field.trim().isEmpty()) {
             return null;
         }
+        String key = (leftHandTraffic ? "L" : "R") + field;
+        Optional<Result> known = MEMO.get(key);
+        if (known == null) {
+            known = Optional.ofNullable(parseUncached(field, leftHandTraffic));
+            MEMO.put(key, known);
+        }
+        return known.orElse(null);
+    }
+
+    private static Result parseUncached(String field, boolean leftHandTraffic) {
         List<String> tokens = tokens(field);
         if (tokens.isEmpty() || startsWith(tokens, THEN)) {
             return null;
@@ -171,7 +197,7 @@ public final class ManeuverText {
         Side side = side(s);
 
         if (containsAny(s, ROUNDABOUT)) {
-            return roundabout(s, side);
+            return roundabout(s, side, leftHandTraffic);
         }
         if (containsAny(s, UTURN)) {
             if (side != null) {
@@ -193,7 +219,7 @@ public final class ManeuverText {
         int straight = firstIndex(s, STRAIGHT);
         int first = min(keep, merge, ramp, turn, straight);
         if (first == Integer.MAX_VALUE) {
-            return null;
+            return side == null && containsAny(s, FERRY) && containsAny(s, TAKE) ? exact(TurnIcon.FERRY) : null;
         }
         if (first == keep) {
             if (side != null) {
@@ -225,10 +251,10 @@ public final class ManeuverText {
         return side == null ? exact(TurnIcon.GO_STRAIGHT) : weak(TurnIcon.GO_STRAIGHT);
     }
 
-    private static Result roundabout(String s, Side side) {
+    private static Result roundabout(String s, Side side, boolean leftHandTraffic) {
         int exit = roundaboutExit(s);
         if (exit > 0) {
-            return new Result(RoundaboutGlyph.rightHandForExit(exit), true, exit);
+            return new Result(RoundaboutGlyph.forExit(exit, leftHandTraffic), true, exit);
         }
         if (containsAny(s, UTURN)) {
             return exact(TurnIcon.RAB_SECT_16_RH);
@@ -265,19 +291,6 @@ public final class ManeuverText {
     private static int clampExit(String digits) {
         int n = Integer.parseInt(digits);
         return n >= 1 && n <= 16 ? n : 0;
-    }
-
-    public static boolean defaultLeftHandTraffic() {
-        return isLeftHandTraffic(Locale.getDefault().getCountry());
-    }
-
-    private static final Set<String> LHT_COUNTRIES = new HashSet<>(Arrays.asList(
-            "IN", "GB", "IE", "AU", "NZ", "JP", "ZA", "PK", "BD", "LK", "NP", "BT", "MY", "SG", "TH", "ID",
-            "HK", "MO", "KE", "UG", "TZ", "ZM", "ZW", "MW", "MZ", "BW", "NA", "LS", "SZ", "MU", "CY", "MT",
-            "JM", "TT", "BS", "BB", "GY", "SR", "FJ", "PG", "BN", "TL", "MV"));
-
-    static boolean isLeftHandTraffic(String country) {
-        return country != null && LHT_COUNTRIES.contains(country.toUpperCase(Locale.ROOT));
     }
 
     private static Side side(String s) {

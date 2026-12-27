@@ -2,6 +2,27 @@
 
 An independent Android companion that forwards navigation to compatible KTM and Husqvarna motorcycle dashboards. All implemented features are available without billing, accounts, subscriptions, or a hosted backend.
 
+## Unreleased: guidance latency and live distance
+
+Navigation apps post rounded distances, late and only every few seconds. These changes shorten every step between that notification and the dashboard, and count the distance down in between:
+
+- **Live distance countdown** (`LiveCountdown`, `LiveDistance`, `TurnFilter`, `SpeedTrack`): GPS speed carries the distance forward between updates. A Kalman filter corrects it with every update and learns how the app rounds and how late it reports. The dash changes in 100 m steps above 1 km, 10 m steps below that and 5 m steps under 100 m. Within one maneuver the value never rises. Without precise location the speed is inferred from the updates, which is less accurate. Toggle: Settings → Navigation → Live distance countdown (on by default).
+- **Guidance thread** (`GuidanceThread`): notifications are read off the main thread; when several arrive together only the newest is used. The arrow model loads when the listener connects, not at the first turn. A partial wake lock (`WAKE_LOCK`) keeps the countdown running with the screen off and expires 60 s after the last update.
+- **Bluetooth queue** (`GattQueue`): authentication first, then arrow, distance and road, then trip details, then telemetry. Newer content replaces waiting content in place. A write refused because the radio is busy is retried after 15 ms instead of being dropped. RSSI and value polling pause within 500 m of a turn.
+- **Fewer writes** (`BccuLink`): only changed fields are written, so a countdown step is one write instead of five. Unchanged fields repeat after 2.5 s when guidance is sent. Gen 2 sends one frame per update, not two, and drops outdated frames.
+- **Google Maps Live Updates layout** (`GoogleMapsTexts`): fields are recognised by content, because Android 16 Live Updates put the instruction where the distance used to be. Updates without an arrow image are no longer dropped.
+- **Measuring it**: Settings → Dashboard data & controls shows "Display delay": the time from queueing a write to its completion, plus the BLE interval when Android reports it. The connection log records the rounding and delay learned for the navigation app.
+- **Learning is kept** (`TurnFilter.learned`): the rounding and delay learned for each navigation app are stored in the preferences (`countdown_<package>`) and loaded for the next ride. Damaged or implausible values are ignored.
+- **Roundabouts in left-hand traffic** (`TrafficSide`, `RoundaboutGlyph`): when only an exit number is known, the exit direction now follows the side of the road. Before, "1st exit" was always drawn leaving to the right. The side comes from the mobile network country, then the SIM, then the phone's region. A calibrated or recognised arrow picture takes precedence over this estimate. In left-hand countries Settings → Navigation offers "Clockwise roundabout symbols" (off by default), which sends the `_LH` symbols; check them in the symbol test first.
+- **Wording:** Portuguese turn phrases and ferries are recognised (`ManeuverText`).
+- **Frozen dashboard** (`BccuLink.DISPLAY_FROZEN_MS`): when display writes worked earlier in the session and then keep failing for 6 s, the link is dropped and the fast reconnect starts.
+- **Notification listener recovery** (`NavListener.ensureConnected`): if Android leaves the listener off although access is granted, KTMnav asks for a rebind after a disconnect, after the bike connects and when the app opens.
+- **Live distance after an automatic start** (`BridgeService`): Android does not give GPS to a service started in the background. The ongoing notification then offers "Turn on live distance".
+- **Turn pictures** (`TurnGlyph`, `TurnGlyphDrawable`, `TurnNames`): all 58 dashboard symbols have their own drawing and a translated name on the Ride tab, in the symbol test and in arrow calibration. Banner icons, handlebar mappings and the notification have icons too. The 16 new icons are Material Symbols (Apache-2.0).
+- **Smaller APK:** native libraries are packaged for `arm64-v8a`, `armeabi-v7a` and `x86_64` only.
+
+`LiveCountdownRideTest` simulates 8 rides under 36 conditions (29 to 108 km/h, updates 0.3 to 2 s late, three rounding modes). Mean distance error: 32.7 m for the notification alone, 10.0 m with GPS, 24.0 m without. In a second test (GPS, updates 1 s late) the remembered learning lowers it from 10.3 m on the first ride to 8.5 m on the next. This is a simulation; no motorcycle, phone or real Google Maps session was used.
+
 ## Version 1.5
 
 Version 1.5 ports the connection handling and the rider-facing extras of the decompiled RideConnect app (`RideConnect-decompiled/`, v0.0.7) and adds navigation that starts from KTMnav itself:

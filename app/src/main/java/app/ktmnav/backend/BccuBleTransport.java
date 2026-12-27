@@ -18,21 +18,19 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
-import java.util.ArrayDeque;
+import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Gen 3 BLE transport for KTM/Husqvarna BCCU dashboards. This class is the Android adapter:
  * LE scanning, connectGatt (TRANSPORT_LE, autoConnect=false), and a serialised GATT operation queue
- * with per-characteristic coalescing. Control operations (auth reply, state, subscriptions, requests)
+ * (GattQueue) that puts guidance ahead of telemetry. Control operations (auth reply, state, subscriptions, requests)
  * wait up to 4 s for their callback and are retried a bounded number of times; the six dashboard
  * display characteristics are written without response and never tear the link down on their own.
  * All protocol sequencing lives in the pure BccuLink state machine.
@@ -45,10 +43,20 @@ public final class BccuBleTransport implements BikeLink {
     private static final long GATT_RETRY_DELAY_MS = 250L;
     private static final int CONTROL_WRITE_ATTEMPTS = 3;
     private static final int CCCD_WRITE_ATTEMPTS = 3;
+    private static final int DISPLAY_WRITE_ATTEMPTS = 8;
+    private static final long DISPLAY_RETRY_DELAY_MS = 15L;
+    private static final double SLOW_INTERVAL_MS = 30.0;
+    private static final long PRIORITY_REQUEST_GAP_MS = 30_000L;
+    private static final long TIMING_LOG_EVERY_WRITES = 500L;
     /** Rider-visible text and icon characteristics: written without response, like RideConnect does. */
     private static final java.util.Set<UUID> DISPLAY_CHARACTERISTICS = java.util.Set.of(
             BccuProtocol.TURN_ICON, BccuProtocol.TURN_DISTANCE, BccuProtocol.TURN_INFO, BccuProtocol.TURN_ROAD,
             BccuProtocol.ETA, BccuProtocol.REMAINING_DISTANCE, BccuProtocol.NOTIFICATION);
+    private static final java.util.Set<UUID> GUIDANCE_CHARACTERISTICS = java.util.Set.of(
+            BccuProtocol.TURN_ICON, BccuProtocol.TURN_DISTANCE, BccuProtocol.TURN_INFO, BccuProtocol.TURN_ROAD);
+    private static final java.util.Set<UUID> SESSION_CHARACTERISTICS = java.util.Set.of(
+            BccuProtocol.AUTH_REQUEST, BccuProtocol.AUTH_REPLY, BccuProtocol.NAVIGATION_STATE,
+            BccuProtocol.TBT_NAV_REQUEST, BccuProtocol.RCM_REMOTE_CONTROL);
 
     private final Context context;
     private final BikeManager bikeManager;
@@ -71,36 +79,14 @@ public final class BccuBleTransport implements BikeLink {
     private java.util.function.Consumer<String> onHandlebarButtonListener;
     private HandlebarMaskListener onHandlebarMaskListener;
 
-    private final Object queueLock = new Object();
-    private final ArrayDeque<GattOp> gattQueue = new ArrayDeque<>();
-    private boolean gattBusy = false;
-    private GattOp currentOp;
+    private final GattQueue gattQueue = new GattQueue();
+    private final LinkTiming timing = new LinkTiming();
+    private volatile long lastPriorityRequestMs;
     private volatile boolean awaitingRssi = false;
 
     private final Object readCallbackLock = new Object();
     private int currentReadOpSeq = 0;
     private int completedReadOpSeq = 0;
-
-    private static final class GattOp {
-        final UUID coalesceKey;
-        final Runnable runnable;
-        final boolean write;
-        /** Control ops count towards link teardown on timeout; display writes do not. */
-        final boolean control;
-        final long timeoutMs;
-        final String label;
-        int attemptsLeft;
-
-        GattOp(UUID coalesceKey, Runnable runnable, boolean write, boolean control, long timeoutMs, int attempts, String label) {
-            this.coalesceKey = coalesceKey;
-            this.runnable = runnable;
-            this.write = write;
-            this.control = control;
-            this.timeoutMs = timeoutMs;
-            this.attemptsLeft = Math.max(1, attempts);
-            this.label = label;
-        }
-    }
 
     private final Runnable gattOpTimeoutRunnable = this::onGattOpTimeout;
     private final Runnable gattOpRetryRunnable = this::retryCurrentOp;
@@ -250,6 +236,15 @@ public final class BccuBleTransport implements BikeLink {
         return link.getHandshakeRecoveries();
     }
 
+    /** Time dashboard writes spend between queueing and completion, or null before the first one. */
+    public String getDisplayTiming() {
+        return isConnected() ? timing.describe() : null;
+    }
+
+    public void setTurnClose(boolean close) {
+        dashboardFeatures.setPollingPaused(close);
+    }
+
     public Integer getRssi() {
         return isConnected() ? dashboardFeatures.getRssi() : null;
     }
@@ -357,13 +352,31 @@ public final class BccuBleTransport implements BikeLink {
     }
 
     @Override
-    public void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText) {
-        link.sendGuidance(distanceText, roadText, etaText, remainingDistanceText);
+    public void sendGuidance(String distanceText, String roadText, String etaText, String remainingDistanceText, TurnIcon icon) {
+        requestFastLinkIfSlow();
+        link.sendGuidance(distanceText, roadText, etaText, remainingDistanceText, icon);
     }
 
-    @Override
-    public void sendTurnIcon(TurnIcon icon) {
-        link.sendTurnIcon(icon);
+    private void requestFastLinkIfSlow() {
+        double interval = timing.intervalMs();
+        long now = SystemClock.elapsedRealtime();
+        if (Double.isNaN(interval) || interval <= SLOW_INTERVAL_MS || now - lastPriorityRequestMs < PRIORITY_REQUEST_GAP_MS) {
+            return;
+        }
+        AppLog.i(TAG, "BLE interval is " + interval + " ms during guidance; requesting a faster link");
+        requestHighConnectionPriority();
+    }
+
+    private void requestHighConnectionPriority() {
+        BluetoothGatt g = gatt;
+        lastPriorityRequestMs = SystemClock.elapsedRealtime();
+        try {
+            if (g != null) {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+            }
+        } catch (SecurityException e) {
+            AppLog.w(TAG, "SecurityException on requestConnectionPriority", e);
+        }
     }
 
     @Override
@@ -551,14 +564,7 @@ public final class BccuBleTransport implements BikeLink {
 
         @Override
         public void requestHighPriority() {
-            BluetoothGatt g = gatt;
-            try {
-                if (g != null) {
-                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                }
-            } catch (SecurityException e) {
-                AppLog.w(TAG, "SecurityException on requestConnectionPriority", e);
-            }
+            requestHighConnectionPriority();
         }
 
         @Override
@@ -578,7 +584,7 @@ public final class BccuBleTransport implements BikeLink {
 
         @Override
         public void requestRssi() {
-            enqueueGattOp(null, false, true, GATT_OP_TIMEOUT_MS, 1, "rssi", () -> {
+            enqueue(new GattQueue.Op(GattQueue.Rank.BACKGROUND, null, false, true, GATT_OP_TIMEOUT_MS, GATT_RETRY_DELAY_MS, 1, "rssi", () -> {
                 BluetoothGatt g = gatt;
                 try {
                     awaitingRssi = true;
@@ -591,7 +597,7 @@ public final class BccuBleTransport implements BikeLink {
                     AppLog.w(TAG, "SecurityException on readRemoteRssi", e);
                     gattOpFinished();
                 }
-            });
+            }));
         }
 
         @Override
@@ -704,6 +710,16 @@ public final class BccuBleTransport implements BikeLink {
             link.onMtuChanged(mtu);
         }
 
+        /** Hidden framework callback; reports the interval the dashboard and phone really agreed on. */
+        @SuppressWarnings("unused")
+        public void onConnectionUpdated(BluetoothGatt g, int interval, int latency, int timeout, int status) {
+            if (isShutdown || g != gatt || status != BluetoothGatt.GATT_SUCCESS) {
+                return;
+            }
+            timing.connectionInterval(interval);
+            AppLog.i(TAG, "BLE interval " + timing.intervalMs() + " ms, latency " + latency);
+        }
+
         @Override
         public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
             if (isShutdown || g != gatt) {
@@ -729,6 +745,8 @@ public final class BccuBleTransport implements BikeLink {
                 if (gattOpFailed("write status " + status)) {
                     return;
                 }
+            } else if (c != null && DISPLAY_CHARACTERISTICS.contains(c.getUuid())) {
+                link.onDisplayWriteDone();
             }
             link.onGattOperationCompleted();
             gattOpFinished();
@@ -806,15 +824,9 @@ public final class BccuBleTransport implements BikeLink {
     // --- Serialised GATT operation queue ---
 
     private void onGattOpTimeout() {
-        if (isShutdown) {
+        GattQueue.Op op = gattQueue.current();
+        if (isShutdown || op == null) {
             return;
-        }
-        GattOp op;
-        synchronized (queueLock) {
-            if (!gattBusy || currentOp == null) {
-                return;
-            }
-            op = currentOp;
         }
         awaitingRssi = false;
         synchronized (readCallbackLock) {
@@ -826,8 +838,15 @@ public final class BccuBleTransport implements BikeLink {
         if ("cccd".equals(op.label) && gattOpFailed("timeout")) {
             return;
         }
+        reportIfDisplayLost(op);
         link.onGattOperationTimeout(op.write, op.control);
         gattOpFinished();
+    }
+
+    private void reportIfDisplayLost(GattQueue.Op op) {
+        if (op.coalesceKey != null) {
+            link.onDisplayWriteLost(op.coalesceKey);
+        }
     }
 
     /**
@@ -835,41 +854,44 @@ public final class BccuBleTransport implements BikeLink {
      * retry was scheduled, false when the caller should finish the op.
      */
     private boolean gattOpFailed(String why) {
-        GattOp op;
-        synchronized (queueLock) {
-            if (!gattBusy || currentOp == null || currentOp.attemptsLeft <= 1 || isShutdown || gatt == null) {
-                return false;
+        GattQueue.Op op = isShutdown || gatt == null ? null : gattQueue.retryCurrent();
+        if (op == null) {
+            GattQueue.Op failed = gattQueue.current();
+            if (failed != null) {
+                AppLog.w(TAG, "GATT " + failed.label + " dropped (" + why + ")");
+                reportIfDisplayLost(failed);
             }
-            op = currentOp;
-            op.attemptsLeft--;
+            return false;
         }
         mainHandler.removeCallbacks(gattOpTimeoutRunnable);
-        AppLog.w(TAG, "GATT " + op.label + " failed (" + why + "); retrying in " + GATT_RETRY_DELAY_MS + " ms (" + op.attemptsLeft + " attempts left)");
+        if (op.control) {
+            AppLog.w(TAG, "GATT " + op.label + " failed (" + why + "); retrying in " + op.retryDelayMs + " ms (" + op.attemptsLeft + " attempts left)");
+        }
         mainHandler.removeCallbacks(gattOpRetryRunnable);
-        mainHandler.postDelayed(gattOpRetryRunnable, GATT_RETRY_DELAY_MS);
+        mainHandler.postDelayed(gattOpRetryRunnable, op.retryDelayMs);
         return true;
     }
 
     private void retryCurrentOp() {
-        GattOp op;
-        synchronized (queueLock) {
-            if (!gattBusy || currentOp == null || isShutdown) {
-                return;
-            }
-            op = currentOp;
+        GattQueue.Op op = gattQueue.current();
+        if (op != null && !isShutdown) {
+            run(op);
         }
+    }
+
+    private void run(GattQueue.Op op) {
         mainHandler.removeCallbacks(gattOpTimeoutRunnable);
         mainHandler.postDelayed(gattOpTimeoutRunnable, op.timeoutMs);
         try {
-            op.runnable.run();
+            op.action.run();
         } catch (Exception e) {
-            AppLog.w(TAG, "Exception re-running GATT op", e);
+            AppLog.w(TAG, "Exception running GATT op", e);
             gattOpFinished();
         }
     }
 
     private void enableCccd(UUID charUuid, boolean indication) {
-        enqueueGattOp(null, true, true, GATT_OP_TIMEOUT_MS, CCCD_WRITE_ATTEMPTS, "cccd", () -> {
+        enqueue(new GattQueue.Op(rankOf(charUuid), null, true, true, GATT_OP_TIMEOUT_MS, GATT_RETRY_DELAY_MS, CCCD_WRITE_ATTEMPTS, "cccd", () -> {
             BluetoothGatt g = this.gatt;
             if (g == null || isShutdown) {
                 gattOpFinished();
@@ -904,11 +926,11 @@ public final class BccuBleTransport implements BikeLink {
                 AppLog.w(TAG, "Exception writing CCCD", e);
                 gattOpFinished();
             }
-        });
+        }));
     }
 
     private void readCharacteristic(UUID charUuid) {
-        enqueueGattOp(null, false, true, GATT_OP_TIMEOUT_MS, 1, "read", () -> {
+        enqueue(new GattQueue.Op(GattQueue.Rank.BACKGROUND, null, false, true, GATT_OP_TIMEOUT_MS, GATT_RETRY_DELAY_MS, 1, "read", () -> {
             BluetoothGatt g = this.gatt;
             if (g == null || isShutdown) {
                 gattOpFinished();
@@ -935,14 +957,15 @@ public final class BccuBleTransport implements BikeLink {
                 AppLog.w(TAG, "Exception reading characteristic " + charUuid, e);
                 gattOpFinished();
             }
-        });
+        }));
     }
 
     private void writeCharacteristic(UUID charUuid, byte[] data, boolean coalesce) {
         boolean canCoalesce = coalesce && !BccuProtocol.AUTH_REPLY.equals(charUuid);
         boolean display = DISPLAY_CHARACTERISTICS.contains(charUuid);
-        enqueueGattOp(canCoalesce ? charUuid : null, true, !display, display ? DISPLAY_OP_TIMEOUT_MS : GATT_OP_TIMEOUT_MS,
-                display ? 1 : CONTROL_WRITE_ATTEMPTS, display ? "display write" : "write", () -> {
+        enqueue(new GattQueue.Op(rankOf(charUuid), canCoalesce ? charUuid : null, true, !display,
+                display ? DISPLAY_OP_TIMEOUT_MS : GATT_OP_TIMEOUT_MS, display ? DISPLAY_RETRY_DELAY_MS : GATT_RETRY_DELAY_MS,
+                display ? DISPLAY_WRITE_ATTEMPTS : CONTROL_WRITE_ATTEMPTS, display ? "display write" : "write", () -> {
             BluetoothGatt g = this.gatt;
             if (g == null || isShutdown) {
                 gattOpFinished();
@@ -959,7 +982,6 @@ public final class BccuBleTransport implements BikeLink {
                 c.setWriteType(noResponse ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
                 c.setValue(data);
                 if (!g.writeCharacteristic(c)) {
-                    AppLog.w(TAG, "writeCharacteristic returned false for " + charUuid);
                     if (!gattOpFailed("writeCharacteristic rejected")) {
                         gattOpFinished();
                     }
@@ -971,7 +993,7 @@ public final class BccuBleTransport implements BikeLink {
                 AppLog.w(TAG, "Exception writing characteristic " + charUuid, e);
                 gattOpFinished();
             }
-        });
+        }));
     }
 
     private BluetoothGattCharacteristic findCharacteristic(BluetoothGatt g, UUID uuid) {
@@ -984,67 +1006,56 @@ public final class BccuBleTransport implements BikeLink {
         return null;
     }
 
-    private void enqueueGattOp(UUID coalesceKey, boolean write, boolean control, long timeoutMs, int attempts, String label, Runnable op) {
-        synchronized (queueLock) {
-            if (isShutdown) {
-                return;
-            }
-            if (coalesceKey != null) {
-                Iterator<GattOp> it = gattQueue.iterator();
-                while (it.hasNext()) {
-                    if (Objects.equals(it.next().coalesceKey, coalesceKey)) {
-                        it.remove();
-                    }
-                }
-            }
-            gattQueue.addLast(new GattOp(coalesceKey, op, write, control, timeoutMs, attempts, label));
+    private static GattQueue.Rank rankOf(UUID characteristic) {
+        if (SESSION_CHARACTERISTICS.contains(characteristic)) {
+            return GattQueue.Rank.SESSION;
         }
+        if (GUIDANCE_CHARACTERISTICS.contains(characteristic)) {
+            return GattQueue.Rank.GUIDANCE;
+        }
+        return DISPLAY_CHARACTERISTICS.contains(characteristic) ? GattQueue.Rank.DETAIL : GattQueue.Rank.BACKGROUND;
+    }
+
+    private void enqueue(GattQueue.Op op) {
+        if (isShutdown) {
+            return;
+        }
+        gattQueue.add(op, SystemClock.elapsedRealtime());
         runNextGattOp();
     }
 
     private void runNextGattOp() {
-        GattOp op;
-        synchronized (queueLock) {
-            if (gattBusy || gattQueue.isEmpty() || isShutdown) {
-                return;
-            }
-            op = gattQueue.pollFirst();
-            gattBusy = true;
-            currentOp = op;
-        }
-        mainHandler.removeCallbacks(gattOpTimeoutRunnable);
-        mainHandler.postDelayed(gattOpTimeoutRunnable, op != null ? op.timeoutMs : GATT_OP_TIMEOUT_MS);
+        GattQueue.Op op = isShutdown ? null : gattQueue.startNext();
         if (op != null) {
-            try {
-                op.runnable.run();
-            } catch (Exception e) {
-                AppLog.w(TAG, "Exception running GATT op", e);
-                gattOpFinished();
-            }
+            run(op);
         }
     }
 
     private void gattOpFinished() {
-        synchronized (queueLock) {
-            if (!gattBusy) {
-                return;
+        if (gattQueue.current() == null) {
+            return;
+        }
+        // Timers go first: once the op is finished another thread may start the next one and its timeout.
+        mainHandler.removeCallbacks(gattOpTimeoutRunnable);
+        mainHandler.removeCallbacks(gattOpRetryRunnable);
+        GattQueue.Op done = gattQueue.finishCurrent();
+        if (done == null) {
+            return;
+        }
+        if (done.write && !done.control) {
+            timing.displayWriteDone(SystemClock.elapsedRealtime() - done.queuedAtMs);
+            if (timing.writes() % TIMING_LOG_EVERY_WRITES == 0) {
+                AppLog.i(TAG, "Dashboard write delay: " + timing.describe());
             }
-            mainHandler.removeCallbacks(gattOpTimeoutRunnable);
-            mainHandler.removeCallbacks(gattOpRetryRunnable);
-            gattBusy = false;
-            currentOp = null;
         }
         runNextGattOp();
     }
 
     private void clearQueue() {
-        synchronized (queueLock) {
-            mainHandler.removeCallbacks(gattOpTimeoutRunnable);
-            mainHandler.removeCallbacks(gattOpRetryRunnable);
-            gattQueue.clear();
-            gattBusy = false;
-            currentOp = null;
-        }
+        gattQueue.clear();
+        mainHandler.removeCallbacks(gattOpTimeoutRunnable);
+        mainHandler.removeCallbacks(gattOpRetryRunnable);
+        timing.reset();
         awaitingRssi = false;
         synchronized (readCallbackLock) {
             completedReadOpSeq = currentReadOpSeq;

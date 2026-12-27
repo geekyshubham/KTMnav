@@ -10,8 +10,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.IBinder;
+
+import app.ktmnav.R;
+import app.ktmnav.UiText;
+import app.ktmnav.backend.ride.RidePrefs;
+import app.ktmnav.backend.ride.RideServices;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -108,10 +114,10 @@ public class BridgeService extends Service {
 
     public static void refreshForegroundType(Context context) {
         BridgeService svc = instance;
-        if (svc == null || foregroundIncludesLocation || !app.ktmnav.backend.ride.RideServices.hasLocationPermission(context)) {
+        if (svc == null || foregroundIncludesLocation || !RideServices.hasLocationPermission(context)) {
             return;
         }
-        if (svc.enterForeground(svc.buildNotification(svc.lastTitle, svc.lastText), true)) {
+        if (svc.enterForeground(true) && foregroundIncludesLocation) {
             AppLog.i(TAG, "Foreground service promoted to include location");
         }
     }
@@ -155,7 +161,7 @@ public class BridgeService extends Service {
         lastTitle = title;
         lastText = text;
 
-        boolean promoted = enterForeground(buildNotification(title, text), shouldRun);
+        boolean promoted = enterForeground(shouldRun);
         if (!shouldRun || !promoted) {
             if (!promoted) {
                 AppLog.w(TAG, "BridgeService could not enter the foreground; stopping");
@@ -173,20 +179,24 @@ public class BridgeService extends Service {
         return START_STICKY;
     }
 
-    private boolean enterForeground(Notification notification, boolean allowLocation) {
-        if (allowLocation && app.ktmnav.backend.ride.RideServices.hasLocationPermission(this)) {
+    private boolean enterForeground(boolean allowLocation) {
+        if (allowLocation && RideServices.hasLocationPermission(this)) {
             try {
-                startForeground(NOTIFICATION_ID, notification,
+                startForeground(NOTIFICATION_ID, buildNotification(lastTitle, lastText, false),
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+                boolean added = !foregroundIncludesLocation;
                 foregroundIncludesLocation = true;
+                if (added) {
+                    Bridge.get(this).settingsChanged();
+                }
                 return true;
             } catch (RuntimeException e) {
                 AppLog.w(TAG, "Location foreground type refused (" + e.getClass().getSimpleName() + "); using connectedDevice only");
             }
         }
         try {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
             foregroundIncludesLocation = false;
+            startForeground(NOTIFICATION_ID, buildNotification(lastTitle, lastText, canOfferLocation()), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
             return true;
         } catch (RuntimeException e) {
             AppLog.w(TAG, "Failed startForeground in BridgeService: " + e.getMessage());
@@ -232,7 +242,7 @@ public class BridgeService extends Service {
             try {
                 NotificationManager nm = svc.getSystemService(NotificationManager.class);
                 if (nm != null) {
-                    nm.notify(NOTIFICATION_ID, svc.buildNotification(title, text));
+                    nm.notify(NOTIFICATION_ID, svc.buildNotification(title, text, svc.canOfferLocation()));
                 }
             } catch (Exception e) {
                 AppLog.w(TAG, "Failed to update notification: " + e.getMessage());
@@ -255,7 +265,13 @@ public class BridgeService extends Service {
         }
     }
 
-    private Notification buildNotification(String title, String text) {
+    /** Android blocks GPS for a service it started in the background until the rider taps something of the app. */
+    private boolean canOfferLocation() {
+        return !foregroundIncludesLocation && RidePrefs.liveDistanceEnabled(getSharedPreferences("ktmnav", MODE_PRIVATE))
+                && RideServices.hasLocationPermission(this);
+    }
+
+    private Notification buildNotification(String title, String text, boolean offerLocation) {
         Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
         PendingIntent pi = PendingIntent.getActivity(
                 this,
@@ -263,11 +279,6 @@ public class BridgeService extends Service {
                 launchIntent != null ? launchIntent : new Intent(),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
-
-        int iconRes = getResources().getIdentifier("ic_launcher", "drawable", getPackageName());
-        if (iconRes == 0) {
-            iconRes = android.R.drawable.ic_dialog_info;
-        }
 
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -278,9 +289,16 @@ public class BridgeService extends Service {
 
         builder.setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(iconRes)
+                .setSmallIcon(R.drawable.ic_navigation)
                 .setContentIntent(pi)
                 .setOngoing(true);
+        if (offerLocation) {
+            PendingIntent start = PendingIntent.getForegroundService(this, 1,
+                    new Intent(this, BridgeService.class).setAction(ACTION_START),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_location_on),
+                    UiText.translate(this, "Turn on live distance"), start).build());
+        }
 
         return builder.build();
     }

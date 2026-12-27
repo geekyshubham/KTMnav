@@ -157,7 +157,7 @@ public final class WazeNavSource implements NavSource {
         }
         if (lower.contains("roundabout")) {
             Matcher m = EXIT_NUMBER.matcher(lower);
-            return RoundaboutGlyph.rightHandForExit(m.find() ? Integer.parseInt(m.group(1)) : 1);
+            return RoundaboutGlyph.forExit(m.find() ? Integer.parseInt(m.group(1)) : 1);
         }
         if (lower.contains("arriving") || lower.contains("arrived") || lower.contains("destination")) return TurnIcon.END;
         if (lower.contains("keep") || lower.contains("fork") || lower.contains("stay")) {

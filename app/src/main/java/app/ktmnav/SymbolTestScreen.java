@@ -3,7 +3,11 @@ package app.ktmnav;
 import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.drawable.BitmapDrawable;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckedTextView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -59,9 +63,7 @@ final class SymbolTestScreen extends FeatureScreen {
                 a.toast(sent ? "Sent to the dashboard." : "Could not send. Connect a Gen 3 motorcycle.");
             });
             show.setContentDescription(fmt("Show %s on dash", icon.name()));
-            LinearLayout copy = copy(icon.name(), fmt("ID %d", icon.getBinary()));
-            mono((TextView) copy.getChildAt(0));
-            itemRow(b, copy, show);
+            itemRow(b, pictured(a.turnTile(icon), TurnNames.of(a, icon), fmt("ID %d", icon.getBinary()) + " · " + icon.name()), show);
             buttons.add(show);
         }
         Button end = action(b, "End symbol test", false, this::end);
@@ -80,9 +82,7 @@ final class SymbolTestScreen extends FeatureScreen {
                 a.toast(sent ? "Sent to the dashboard." : "Could not send. Connect a Gen 3 motorcycle.");
             });
             show.setContentDescription(fmt("Show %s on dash", icon.name()));
-            LinearLayout copy = copy(icon.name(), fmt("ID %d", icon.getBinary()));
-            mono((TextView) copy.getChildAt(0));
-            itemRow(b, copy, show);
+            itemRow(b, pictured(a.iconTile(TurnNames.iconOf(icon)), tr(TurnNames.english(icon)), fmt("ID %d", icon.getBinary()) + " · " + icon.name()), show);
             buttons.add(show);
         }
         Button end = action(b, "End symbol test", false, this::end);
@@ -121,9 +121,8 @@ final class SymbolTestScreen extends FeatureScreen {
                     refresh[0].run();
                 }));
                 forget.setContentDescription(fmt("Forget calibration %s", e.icon.name()));
-                LinearLayout copy = copy(e.icon.name(), appName(e.pkg) + " · " + e.hash.substring(0, Math.min(8, e.hash.length())));
-                mono((TextView) copy.getChildAt(0));
-                itemRow(saved, copy, forget);
+                String origin = appName(e.pkg) + " · " + e.hash.substring(0, Math.min(8, e.hash.length()));
+                itemRow(saved, pictured(a.turnTile(e.icon), TurnNames.of(a, e.icon), origin), forget);
             }
             enable(clearAll, !entries.isEmpty() || !captures.isEmpty());
         };
@@ -151,7 +150,7 @@ final class SymbolTestScreen extends FeatureScreen {
         thumb.setBackground(a.shape(THUMB_BACKGROUND, 8, true));
         thumb.setContentDescription(fmt("Unrecognised arrow from %s", appName(c.pkg)));
         r.addView(thumb, new LinearLayout.LayoutParams(a.dp(64), a.dp(64)));
-        String suggestion = c.suggestion != null && c.suggestion != TurnIcon.UNKNOWN ? fmt("Suggested: %s", c.suggestion.name()) : tr("No suggestion");
+        String suggestion = c.suggestion != null && c.suggestion != TurnIcon.UNKNOWN ? fmt("Suggested: %s", TurnNames.of(a, c.suggestion)) : tr("No suggestion");
         LinearLayout info = copy(appName(c.pkg), suggestion + "\n" + fmt("Seen %d times", c.count));
         info.setPadding(a.dp(12), 0, 0, 0);
         a.grow(r, info);
@@ -160,19 +159,35 @@ final class SymbolTestScreen extends FeatureScreen {
         assign.setContentDescription(fmt("Assign symbol for arrow from %s", appName(c.pkg)));
     }
 
+    private LinearLayout pictured(View picture, String title, String detail) {
+        LinearLayout r = a.row();
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(a.dp(56), a.dp(56));
+        p.setMarginEnd(a.dp(12));
+        r.addView(picture, p);
+        a.grow(r, copy(title, detail));
+        return r;
+    }
+
+    private ArrayAdapter<TurnIcon> symbolList(List<TurnIcon> icons) {
+        return new ArrayAdapter<TurnIcon>(a, android.R.layout.simple_list_item_single_choice, icons) {
+            @Override public View getView(int position, View recycled, ViewGroup parent) {
+                CheckedTextView row = (CheckedTextView) super.getView(position, recycled, parent);
+                row.setText(TurnNames.of(a, getItem(position)));
+                row.setCompoundDrawablesRelativeWithIntrinsicBounds(a.turnGlyph(getItem(position), 40), null, null, null);
+                row.setCompoundDrawablePadding(a.dp(16));
+                return row;
+            }
+        };
+    }
+
     private void assign(IconCalibrationStore store, IconCalibrationStore.Capture c, Runnable refresh) {
         List<TurnIcon> icons = new ArrayList<>();
         for (TurnIcon icon : TurnIcon.values()) if (icon != TurnIcon.UNKNOWN) icons.add(icon);
-        String[] labels = new String[icons.size()];
-        int checked = -1;
-        for (int i = 0; i < labels.length; i++) {
-            labels[i] = icons.get(i).name();
-            if (icons.get(i) == c.suggestion) checked = i;
-        }
+        int checked = icons.indexOf(c.suggestion);
         new AlertDialog.Builder(a).setTitle(tr("Assign dashboard symbol"))
-            .setSingleChoiceItems(labels, checked, (d, n) -> {
+            .setSingleChoiceItems(symbolList(icons), checked, (d, n) -> {
                 d.dismiss();
-                if (store.label(c.hash, icons.get(n))) a.toast(fmt("Arrow saved as %s.", icons.get(n).name()));
+                if (store.label(c.hash, icons.get(n))) a.toast(fmt("Arrow saved as %s.", TurnNames.of(a, icons.get(n))));
                 else a.toast("Could not save this calibration.");
                 refresh.run();
             }).setNegativeButton(tr("Cancel"), null).show();

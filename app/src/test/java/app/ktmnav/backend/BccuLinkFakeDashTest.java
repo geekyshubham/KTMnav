@@ -151,6 +151,7 @@ public class BccuLinkFakeDashTest {
                 new Datapoint(202, "bCCU_Voltage", "T_FLOAT", "V", 5000, 1000, 60000, true),
                 new Datapoint(349, "DASH_Odo_Meter_Extended", "T_FLOAT", "km", 5000, 1000, 60000, true)));
         l.getFeatures().setMarqueeEnabled(true);
+        l.setClock(clock::now);
         return l;
     }
 
@@ -253,9 +254,8 @@ public class BccuLinkFakeDashTest {
         }
 
         int beforeGuidance = radio.ops.size();
-        link.sendGuidance("250 m", "Café Straße", "2:12 pm", "5.0 km");
-        link.sendTurnIcon(TurnIcon.QUITE_RIGHT);
-        Assert.assertEquals(Arrays.asList("WRITE 0705*", "WRITE 0707*", "WRITE 0708*", "WRITE 0709*", "WRITE 0704*"),
+        link.sendGuidance("250 m", "Café Straße", "2:12 pm", "5.0 km", TurnIcon.QUITE_RIGHT);
+        Assert.assertEquals("the arrow goes out first", Arrays.asList("WRITE 0704*", "WRITE 0705*", "WRITE 0707*", "WRITE 0708*", "WRITE 0709*"),
                 radio.kindsSince(beforeGuidance));
         Assert.assertArrayEquals(label(3, "250 m"), plain(radio.lastWrite(BccuProtocol.TURN_DISTANCE), key, iv));
         Assert.assertArrayEquals(label(3, "Cafe Strasse"), plain(radio.lastWrite(BccuProtocol.TURN_ROAD), key, iv));
@@ -263,7 +263,7 @@ public class BccuLinkFakeDashTest {
         Assert.assertArrayEquals(label(3, "5.0 km"), plain(radio.lastWrite(BccuProtocol.REMAINING_DISTANCE), key, iv));
         Assert.assertArrayEquals(bytes(0x03, 0x07), plain(radio.lastWrite(BccuProtocol.TURN_ICON), key, iv));
 
-        link.sendGuidance(null, null, "KTMnav", null);
+        link.sendGuidance(null, null, "KTMnav", null, null);
         Assert.assertArrayEquals("non-clock ETA is hidden, never sent as text", label(1, ""), plain(radio.lastWrite(BccuProtocol.ETA), key, iv));
 
         int beforeGreetingExpiry = radio.ops.size();
@@ -424,7 +424,7 @@ public class BccuLinkFakeDashTest {
     }
 
     private byte[] sendAndLast(String distance) {
-        link.sendGuidance(distance, null, null, null);
+        link.sendGuidance(distance, null, null, null, null);
         return radio.lastWrite(BccuProtocol.TURN_DISTANCE);
     }
 
@@ -645,10 +645,129 @@ public class BccuLinkFakeDashTest {
         Assert.assertTrue(link.isAuthenticated());
         Assert.assertEquals("re-key is silent: no new state report", connectedReports, states.size());
 
-        link.sendGuidance("1 km", null, null, null);
+        link.sendGuidance("1 km", null, null, null, null);
         Assert.assertArrayEquals(label(3, "1 km"), plain(radio.lastWrite(BccuProtocol.TURN_DISTANCE), dash.keys.get(9), dash.tempIv));
         Assert.assertTrue(link.showBanner("msg", "Hi", DashBannerArbiter.PRIORITY_MESSAGE, 0, BccuProtocol.NotificationIcon.INFORMATION));
         Assert.assertArrayEquals(bytes(0x03, 0x02, 'H', 'i'), plain(radio.lastWrite(BccuProtocol.NOTIFICATION), dash.keys.get(9), dash.tempIv));
+    }
+
+    private FakeDash connected() {
+        link.start(ADDR, "390 Duke", BccuLink.Start.DIRECT, 0);
+        FakeDash dash = linkUpAndNonce();
+        dashSends(dash, 0, 0x11, 0);
+        dashSends(dash, 1, 0x00, 2);
+        dashSends(dash, 16, 0x01, 16);
+        return dash;
+    }
+
+    private List<String> guide(String distance, TurnIcon icon) {
+        int before = radio.ops.size();
+        link.sendGuidance(distance, "Lake Road", "14:12", "5.0 km", icon);
+        return radio.kindsSince(before);
+    }
+
+    @Test
+    public void onlyChangedFieldsAreWritten() {
+        connected();
+        guide("250 m", TurnIcon.QUITE_LEFT);
+        Assert.assertEquals(List.of("WRITE 0705*"), guide("240 m", TurnIcon.QUITE_LEFT));
+        Assert.assertEquals(List.of(), guide("240 m", TurnIcon.QUITE_LEFT));
+        Assert.assertEquals("a new turn sends the arrow before the distance", List.of("WRITE 0704*", "WRITE 0705*"),
+                guide("600 m", TurnIcon.QUITE_RIGHT));
+    }
+
+    @Test
+    public void unchangedFieldsAreRefreshedAfterAWhile() {
+        connected();
+        guide("250 m", TurnIcon.QUITE_LEFT);
+        clock.advance(BccuLink.FIELD_REFRESH_MS - 1);
+        Assert.assertEquals(List.of(), guide("250 m", TurnIcon.QUITE_LEFT));
+        clock.advance(1);
+        Assert.assertEquals(5, guide("250 m", TurnIcon.QUITE_LEFT).size());
+    }
+
+    @Test
+    public void aLostWriteIsSentAgain() {
+        connected();
+        guide("250 m", TurnIcon.QUITE_LEFT);
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        Assert.assertEquals(List.of("WRITE 0705*"), guide("250 m", TurnIcon.QUITE_LEFT));
+    }
+
+    @Test
+    public void aReconnectedDashGetsEveryFieldAgain() {
+        connected();
+        guide("250 m", TurnIcon.QUITE_LEFT);
+        link.onLinkDown(8);
+        clock.advance(BccuLink.FAST_RECONNECT_DELAYS_MS[0]);
+        FakeDash dash = linkUpAndNonce();
+        dashSends(dash, BccuProtocol.CMD_HELLO, 0x1F, BccuHandshake.REPLY_USE_KEY_POOL);
+        dashSends(dash, 16 | 3, 0x00, 16 | 3);
+        Assert.assertEquals(5, guide("250 m", TurnIcon.QUITE_LEFT).size());
+    }
+
+    @Test
+    public void unknownArrowAndMissingDistanceAreHiddenInsteadOfLeftBehind() {
+        FakeDash dash = connected();
+        guide("250 m", TurnIcon.QUITE_LEFT);
+        guide("", TurnIcon.UNDEFINED);
+        byte[] key = dash.keys.get(0);
+        Assert.assertArrayEquals(bytes(0x01, 0x01), plain(radio.lastWrite(BccuProtocol.TURN_ICON), key, dash.tempIv));
+        Assert.assertArrayEquals(label(1, ""), plain(radio.lastWrite(BccuProtocol.TURN_DISTANCE), key, dash.tempIv));
+    }
+
+    @Test
+    public void aDashThatStopsAcceptingWritesIsReconnected() {
+        connected();
+        link.onDisplayWriteDone();
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        clock.advance(BccuLink.DISPLAY_FROZEN_MS - 1);
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        clock.advance(0);
+        Assert.assertEquals(BccuLink.Phase.AUTHENTICATED, link.getPhase());
+        clock.advance(1);
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        clock.advance(0);
+        Assert.assertNotEquals(BccuLink.Phase.AUTHENTICATED, link.getPhase());
+        clock.advance(BccuLink.FAST_RECONNECT_DELAYS_MS[0]);
+        Assert.assertEquals("reconnects straight away", BccuLink.Phase.CONNECTING, link.getPhase());
+    }
+
+    @Test
+    public void oneSuccessfulWriteClearsTheFrozenSuspicion() {
+        connected();
+        link.onDisplayWriteDone();
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        clock.advance(BccuLink.DISPLAY_FROZEN_MS);
+        link.onDisplayWriteDone();
+        link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+        clock.advance(0);
+        Assert.assertEquals(BccuLink.Phase.AUTHENTICATED, link.getPhase());
+    }
+
+    @Test
+    public void aDashThatNeverConfirmedAWriteKeepsItsLink() {
+        connected();
+        for (int i = 0; i < 5; i++) {
+            link.onDisplayWriteLost(BccuProtocol.TURN_DISTANCE);
+            clock.advance(BccuLink.DISPLAY_FROZEN_MS);
+        }
+        Assert.assertEquals(BccuLink.Phase.AUTHENTICATED, link.getPhase());
+    }
+
+    @Test
+    public void pollingPausesCloseToATurn() {
+        connected();
+        clock.advance(BccuLink.POST_AUTH_PROBE_DELAY_MS);
+        link.getFeatures().setPollingPaused(true);
+        int before = radio.ops.size();
+        clock.advance(DashboardFeatures.VALUE_POLL_INTERVAL_MS);
+        Assert.assertFalse(radio.kindsSince(before).contains("RSSI"));
+        Assert.assertFalse(radio.kindsSince(before).contains("WRITE 0601"));
+        link.getFeatures().setPollingPaused(false);
+        clock.advance(DashboardFeatures.VALUE_POLL_INTERVAL_MS);
+        Assert.assertTrue(radio.kindsSince(before).contains("RSSI"));
+        Assert.assertTrue(radio.kindsSince(before).contains("WRITE 0601"));
     }
 
     @Test

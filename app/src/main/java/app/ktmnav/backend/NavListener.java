@@ -1,7 +1,11 @@
 package app.ktmnav.backend;
 
+import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -10,6 +14,7 @@ import java.io.File;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * NotificationListenerService that listens for navigation updates from supported third-party apps.
@@ -30,10 +35,13 @@ public class NavListener extends NotificationListenerService {
      * old one arrives first. Guidance is only ended when nothing new follows within this window.
      */
     public static final long REMOVAL_DEBOUNCE_MS = 2000L;
+    private static final long MAX_POST_AGE_MS = 5000L;
+    private static final long REBIND_DELAY_MS = 1500L;
 
     private final Map<String, NavSource> sources = new HashMap<>();
     private final Map<String, Runnable> pendingRemovals = new HashMap<>();
-    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Map<String, AtomicReference<StatusBarNotification>> waiting = new HashMap<>();
+    private final Handler handler = GuidanceThread.handler();
     private final CallNotifications calls = new CallNotifications();
 
     @Override
@@ -76,6 +84,22 @@ public class NavListener extends NotificationListenerService {
         connected = false;
         stopTrackBanner();
         super.onListenerDisconnected();
+        Context app = getApplicationContext();
+        handler.postDelayed(() -> ensureConnected(app), REBIND_DELAY_MS);
+    }
+
+    /** Android sometimes drops the listener and leaves it off; without it no turn reaches the dashboard. */
+    static void ensureConnected(Context context) {
+        try {
+            ComponentName listener = new ComponentName(context, NavListener.class);
+            NotificationManager notifications = context.getSystemService(NotificationManager.class);
+            if (!connected && notifications != null && notifications.isNotificationListenerAccessGranted(listener)) {
+                AppLog.w(TAG, "Notification listener is off although access is allowed; asking Android to restart it");
+                requestRebind(listener);
+            }
+        } catch (RuntimeException e) {
+            AppLog.w(TAG, "Could not restart the notification listener", e);
+        }
     }
 
     @Override
@@ -120,6 +144,7 @@ public class NavListener extends NotificationListenerService {
         } catch (Throwable t) {
             Log.w(TAG, "Error replaying active notifications", t);
         }
+        handler.post(() -> ManeuverClassifier.warmUp(this));
     }
 
     @Override
@@ -127,18 +152,42 @@ public class NavListener extends NotificationListenerService {
         if (sbn == null) return;
         String pkg = sbn.getPackageName();
 
-        NavSource source = sources.get(pkg);
-        if (source == null) {
+        if (!sources.containsKey(pkg)) {
             onOtherNotificationPosted(sbn);
             return;
         }
+        AtomicReference<StatusBarNotification> slot;
+        synchronized (waiting) {
+            slot = waiting.get(sbn.getKey());
+            if (slot != null) {
+                slot.set(sbn);
+                return;
+            }
+            slot = new AtomicReference<>(sbn);
+            waiting.put(sbn.getKey(), slot);
+        }
+        AtomicReference<StatusBarNotification> queued = slot;
+        handler.post(() -> forwardLatest(sbn.getKey(), queued));
+    }
 
+    /** Runs on the guidance thread; when updates arrived faster than they were read, only the newest one is used. */
+    private void forwardLatest(String key, AtomicReference<StatusBarNotification> slot) {
+        synchronized (waiting) {
+            waiting.remove(key, slot);
+        }
+        forward(slot.get());
+    }
+
+    private void forward(StatusBarNotification sbn) {
+        String pkg = sbn.getPackageName();
+        NavSource source = sources.get(pkg);
         if (!isPackageEnabled(pkg)) {
             Log.d(TAG, "Dropping navigation from disabled source: " + pkg);
             return;
         }
 
         try {
+            TrafficSide.refresh(this);
             NavUpdate update = source.parse(this, sbn);
             if (update == null) {
                 return;
@@ -149,13 +198,19 @@ public class NavListener extends NotificationListenerService {
             cancelPendingRemoval(pkg);
 
             Log.d(TAG, "Guidance from " + pkg + ": " + LogRedact.nav(update));
-            Bridge.get(this).onNavGuidance(pkg, update);
+            Bridge.get(this).onNavGuidance(pkg, update, postedAt(sbn));
             captureArrowIfEnabled(update);
         } catch (RuntimeException e) {
             Log.w(TAG, "Malformed notification from " + pkg + ", ignoring", e);
         } catch (Throwable t) {
             Log.w(TAG, "Unexpected error parsing notification from " + pkg, t);
         }
+    }
+
+    /** Elapsed realtime at which the app posted; ages outside 0..5 s (clock changes, replays) count as now. */
+    private static long postedAt(StatusBarNotification sbn) {
+        long age = System.currentTimeMillis() - sbn.getPostTime();
+        return SystemClock.elapsedRealtime() - (age >= 0 && age <= MAX_POST_AGE_MS ? age : 0L);
     }
 
     private void onOtherNotificationPosted(StatusBarNotification sbn) {
@@ -184,6 +239,17 @@ public class NavListener extends NotificationListenerService {
             return;
         }
 
+        if (sources.containsKey(pkg)) {
+            // An update posted after this removal must also be handled after it.
+            synchronized (waiting) {
+                waiting.remove(sbn.getKey());
+            }
+            handler.post(() -> onNavNotificationRemoved(sbn));
+        }
+    }
+
+    private void onNavNotificationRemoved(StatusBarNotification sbn) {
+        String pkg = sbn.getPackageName();
         NavSource source = sources.get(pkg);
         if (source != null) {
             try {

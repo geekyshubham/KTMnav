@@ -39,6 +39,8 @@ public final class RideServices {
     private boolean bikeConnected;
     private boolean bikeRecent;
     private boolean manualActive;
+    private boolean guiding;
+    private volatile SpeedMonitor.SpeedListener speedListener;
     private volatile String status = STATUS_OFF;
     private volatile boolean permissionNeeded;
     private volatile boolean recording;
@@ -66,7 +68,10 @@ public final class RideServices {
         thread.start();
         handler = new Handler(thread.getLooper());
         RideScheduler scheduler = new HandlerScheduler(handler);
-        speed = new SpeedMonitor(app, thread.getLooper(), scheduler, sink);
+        speed = new SpeedMonitor(app, thread.getLooper(), scheduler, sink, (mps, atMs) -> {
+            SpeedMonitor.SpeedListener l = speedListener;
+            if (l != null) l.onSpeed(mps, atMs);
+        });
         recorder = new RouteRecorder(app, handler, store);
         beeper = new TurnBeeper(scheduler, new AudioTrackBeepOutput(), this::currentSpeedKmh);
         handler.post(() -> {
@@ -119,11 +124,28 @@ public final class RideServices {
     }
 
     public void onGuidance(String distanceText, TurnIcon icon) {
-        post(() -> beeper.onGuidance(distanceText, icon));
+        post(() -> {
+            setGuiding(true);
+            beeper.onGuidance(distanceText, icon);
+        });
     }
 
     public void onGuidanceEnded() {
-        post(() -> beeper.onGuidanceEnded());
+        post(() -> {
+            setGuiding(false);
+            beeper.onGuidanceEnded();
+        });
+    }
+
+    private void setGuiding(boolean active) {
+        if (guiding == active) return;
+        guiding = active;
+        apply();
+    }
+
+    /** Receives GPS speed on the ride thread while guidance runs or the speed alert is on. */
+    public void setSpeedListener(SpeedMonitor.SpeedListener listener) {
+        speedListener = listener;
     }
 
     public void settingsChanged() {
@@ -201,9 +223,11 @@ public final class RideServices {
         beeper.configure(RidePrefs.beeperEnabled(prefs), RidePrefs.beeperVolume(prefs), RidePrefs.beeperSwap(prefs));
         boolean overspeedOn = RidePrefs.overspeedEnabled(prefs);
         speed.configure(overspeedOn, RidePrefs.overspeedLimit(prefs));
-        boolean speedOk = false;
-        if (overspeedOn && bikeConnected && perm) speedOk = speed.start();
+        boolean countdownOn = guiding && RidePrefs.liveDistanceEnabled(prefs);
+        boolean speedRunning = false;
+        if ((overspeedOn || countdownOn) && bikeConnected && perm) speedRunning = speed.start();
         else speed.stop();
+        boolean speedOk = overspeedOn && speedRunning;
         String mode = RidePrefs.recordingMode(prefs);
         if (RidePrefs.MODE_OFF.equals(mode)) manualActive = false;
         recorder.setRecording(perm && RidePrefs.shouldRecord(mode, bikeRecent, manualActive));

@@ -144,7 +144,7 @@ public final class CalimotoNavSource implements NavSource {
         String lower = phrase.trim().toLowerCase(Locale.ROOT);
         int exit = roundaboutExitOf(lower);
         if (exit >= 1) {
-            return RoundaboutGlyph.rightHandForExit(exit);
+            return RoundaboutGlyph.forExit(exit);
         }
         for (Map.Entry<String, TurnIcon> entry : PHRASE_PREFIXES) {
             if (lower.startsWith(entry.getKey())) {

@@ -1,12 +1,16 @@
 package app.ktmnav.backend;
 
 import android.content.Context;
+import android.os.SystemClock;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Pure Gen 3 BCCU link state machine (no Android Bluetooth types): reconnect search, dash-boot
@@ -47,6 +51,11 @@ public final class BccuLink {
     public static final long POST_AUTH_PROBE_DELAY_MS = 3000L;
     /** Keepalive key re-selections arriving closer together than this are answered once. */
     public static final long KEY_RESELECT_THROTTLE_MS = 200L;
+    /** An unchanged dashboard field is written again only when its last write is older than this. */
+    public static final long FIELD_REFRESH_MS = 2500L;
+    /** A dashboard that accepted writes before and then none for this long is frozen; the link is rebuilt. */
+    public static final long DISPLAY_FROZEN_MS = 6000L;
+    private static final long NOT_FAILING = Long.MIN_VALUE;
 
     public enum Start { DIRECT, SCAN, SETTLE }
 
@@ -149,6 +158,20 @@ public final class BccuLink {
     private byte[] sessionIv;
     private VehicleProfile profile;
     private final AtomicLong lastButtonSeq = new AtomicLong();
+    private final Map<UUID, ShownField> shownFields = new ConcurrentHashMap<>();
+    private LongSupplier clock = SystemClock::elapsedRealtime;
+    private final AtomicLong displayFailingSinceMs = new AtomicLong(NOT_FAILING);
+    private volatile boolean displayWritesWork;
+
+    private static final class ShownField {
+        final byte[] payload;
+        final long writtenAtMs;
+
+        ShownField(byte[] payload, long writtenAtMs) {
+            this.payload = payload;
+            this.writtenAtMs = writtenAtMs;
+        }
+    }
 
     private Object phaseTimer;
     private Object handshakeTimer;
@@ -197,6 +220,10 @@ public final class BccuLink {
 
     public DashboardFeatures getFeatures() {
         return features;
+    }
+
+    synchronized void setClock(LongSupplier clock) {
+        this.clock = clock;
     }
 
     public synchronized Phase getPhase() {
@@ -310,6 +337,9 @@ public final class BccuLink {
         pendingInfoReads = 0;
         consecutiveGattTimeouts = 0;
         reselectThrottled = false;
+        shownFields.clear();
+        displayWritesWork = false;
+        displayFailingSinceMs.set(NOT_FAILING);
         features.onDisconnected();
     }
 
@@ -756,6 +786,7 @@ public final class BccuLink {
         BccuHandshake.Result result = handshake.onAuthRequest(value);
         if (result == BccuHandshake.Result.AUTHENTICATED) {
             activeKey = handshake.getActiveSessionKey();
+            shownFields.clear();
             AppLog.i(TAG, "Dash switched the session key mid-session (index " + handshake.getActiveKeyIndex() + ")");
             features.beginSession(activeKey, sessionIv, profile != null && profile.hasPrpc());
         } else if (result == BccuHandshake.Result.KEY_POOL_MISSING) {
@@ -844,47 +875,82 @@ public final class BccuLink {
         radio.write(characteristic, BccuCrypto.INSTANCE.encryptData(payload, activeKey, sessionIv), coalesce);
     }
 
+    private void show(UUID characteristic, byte[] payload) {
+        shownFields.put(characteristic, new ShownField(payload, clock.getAsLong()));
+        writeData(characteristic, payload, true);
+    }
+
+    private void showIfStale(UUID characteristic, byte[] payload) {
+        ShownField shown = shownFields.get(characteristic);
+        if (shown == null || !Arrays.equals(shown.payload, payload) || clock.getAsLong() - shown.writtenAtMs >= FIELD_REFRESH_MS) {
+            show(characteristic, payload);
+        }
+    }
+
+    /** The radio gave up on a display write, so the field must be sent again even if its text does not change. */
+    public void onDisplayWriteLost(UUID characteristic) {
+        shownFields.remove(characteristic);
+        long now = clock.getAsLong();
+        if (!displayWritesWork || displayFailingSinceMs.compareAndSet(NOT_FAILING, now)) {
+            return;
+        }
+        long since = displayFailingSinceMs.get();
+        if (since != NOT_FAILING && now - since >= DISPLAY_FROZEN_MS && displayFailingSinceMs.compareAndSet(since, NOT_FAILING)) {
+            schedule(this::dropFrozenLink, 0L);
+        }
+    }
+
+    public void onDisplayWriteDone() {
+        displayWritesWork = true;
+        displayFailingSinceMs.set(NOT_FAILING);
+    }
+
+    private void dropFrozenLink() {
+        if (phase == Phase.AUTHENTICATED) {
+            AppLog.w(TAG, "The dashboard accepts no more writes; reconnecting");
+            onLinkDown(-1);
+        }
+    }
+
     private void sendGreeting() {
         String user = store.userName();
         String text = (user == null || user.trim().isEmpty()) ? "Welcome to KTMnav" : "Hi " + user.trim() + "!";
         BccuProtocol p = BccuProtocol.INSTANCE;
-        writeData(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(TurnIcon.START, BccuProtocol.Visibility.FULL), true);
-        writeData(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload(text, BccuProtocol.Visibility.FULL), true);
-        writeData(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload("", BccuProtocol.Visibility.OFF), true);
+        show(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(TurnIcon.START, BccuProtocol.Visibility.FULL));
+        show(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload(text, BccuProtocol.Visibility.FULL));
+        show(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload("", BccuProtocol.Visibility.OFF));
         guidanceClearTimer = cancel(guidanceClearTimer);
         guidanceClearTimer = schedule(this::clearGuidanceNow, GREETING_MS);
     }
 
-    public synchronized void sendGuidance(String distanceText, String roadText, String etaText, String remainingText) {
+    /** Arrow first, then distance and road, then trip details. A null field keeps what the dash shows; an empty one hides it. */
+    public synchronized void sendGuidance(String distanceText, String roadText, String etaText, String remainingText, TurnIcon icon) {
         if (!ready()) {
             return;
         }
         guidanceClearTimer = cancel(guidanceClearTimer);
         BccuProtocol p = BccuProtocol.INSTANCE;
-        BccuProtocol.Visibility full = BccuProtocol.Visibility.FULL;
+        if (icon != null) {
+            boolean drawable = icon != TurnIcon.UNDEFINED && icon != TurnIcon.UNKNOWN;
+            showIfStale(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(icon, visibleIf(drawable)));
+        }
         if (distanceText != null) {
-            writeData(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload(distanceText, full), true);
+            showIfStale(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload(distanceText, visibleIf(!distanceText.isEmpty())));
         }
         if (roadText != null) {
-            writeData(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload(roadText, full), true);
+            showIfStale(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload(roadText, visibleIf(!roadText.isEmpty())));
         }
         if (etaText != null) {
             String eta = DashText.normalizeEta(etaText);
-            writeData(BccuProtocol.ETA, eta != null ? p.buildEtaPayload(eta, full)
-                    : p.buildEtaPayload("", BccuProtocol.Visibility.OFF), true);
+            showIfStale(BccuProtocol.ETA, p.buildEtaPayload(eta != null ? eta : "", visibleIf(eta != null)));
         }
         if (remainingText != null) {
-            writeData(BccuProtocol.REMAINING_DISTANCE, p.buildRemainingDistancePayload(remainingText, full), true);
+            showIfStale(BccuProtocol.REMAINING_DISTANCE, p.buildRemainingDistancePayload(remainingText, visibleIf(!remainingText.isEmpty())));
         }
     }
 
-    public synchronized void sendTurnIcon(TurnIcon icon) {
-        if (!ready()) {
-            return;
-        }
-        BccuProtocol.Visibility vis = (icon == null || icon == TurnIcon.UNDEFINED || icon == TurnIcon.UNKNOWN)
-                ? BccuProtocol.Visibility.OFF : BccuProtocol.Visibility.FULL;
-        writeData(BccuProtocol.TURN_ICON, BccuProtocol.INSTANCE.buildTurnIconPayload(icon, vis), true);
+    private static BccuProtocol.Visibility visibleIf(boolean visible) {
+        return visible ? BccuProtocol.Visibility.FULL : BccuProtocol.Visibility.OFF;
     }
 
     public synchronized void clearGuidance() {
@@ -902,12 +968,12 @@ public final class BccuLink {
         }
         BccuProtocol p = BccuProtocol.INSTANCE;
         BccuProtocol.Visibility off = BccuProtocol.Visibility.OFF;
-        writeData(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(TurnIcon.UNDEFINED, off), true);
-        writeData(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload("", off), true);
-        writeData(BccuProtocol.TURN_INFO, p.buildTurnInfoPayload("", off), true);
-        writeData(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload("", off), true);
-        writeData(BccuProtocol.ETA, p.buildEtaPayload("", off), true);
-        writeData(BccuProtocol.REMAINING_DISTANCE, p.buildRemainingDistancePayload("", off), true);
+        show(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(TurnIcon.UNDEFINED, off));
+        show(BccuProtocol.TURN_DISTANCE, p.buildTurnDistancePayload("", off));
+        show(BccuProtocol.TURN_INFO, p.buildTurnInfoPayload("", off));
+        show(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload("", off));
+        show(BccuProtocol.ETA, p.buildEtaPayload("", off));
+        show(BccuProtocol.REMAINING_DISTANCE, p.buildRemainingDistancePayload("", off));
     }
 
     public boolean showBanner(String owner, String text, int priority, long holdMs, BccuProtocol.NotificationIcon icon) {
@@ -930,8 +996,8 @@ public final class BccuLink {
         guidanceClearTimer = cancel(guidanceClearTimer);
         int id = turnIconId & 0xFF;
         BccuProtocol p = BccuProtocol.INSTANCE;
-        writeData(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(id, BccuProtocol.Visibility.FULL), true);
-        writeData(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload("Icon " + id, BccuProtocol.Visibility.FULL), true);
+        show(BccuProtocol.TURN_ICON, p.buildTurnIconPayload(id, BccuProtocol.Visibility.FULL));
+        show(BccuProtocol.TURN_ROAD, p.buildTurnRoadPayload("Icon " + id, BccuProtocol.Visibility.FULL));
         return true;
     }
 

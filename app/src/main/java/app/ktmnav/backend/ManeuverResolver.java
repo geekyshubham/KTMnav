@@ -28,7 +28,7 @@ public final class ManeuverResolver {
 
     public static Resolution resolve(ManeuverText.Result text, TurnIcon calibrated, Fallback fallback) {
         if (text != null && text.exact && usable(text.icon)) {
-            return new Resolution(text.icon, Source.TEXT);
+            return text.roundaboutExit > 0 ? roundabout(text, calibrated, fallback) : new Resolution(text.icon, Source.TEXT);
         }
         if (usable(calibrated)) {
             return new Resolution(calibrated, Source.CALIBRATION);
@@ -41,6 +41,15 @@ public final class ManeuverResolver {
             return new Resolution(text.icon, Source.TEXT_WEAK);
         }
         return new Resolution(model, Source.NONE);
+    }
+
+    /** An exit number only allows a guess at the direction; the app's own picture shows the real one. */
+    private static Resolution roundabout(ManeuverText.Result text, TurnIcon calibrated, Fallback fallback) {
+        if (RoundaboutGlyph.isRoundabout(calibrated)) {
+            return new Resolution(calibrated, Source.CALIBRATION);
+        }
+        TurnIcon model = fallback != null ? fallback.get() : null;
+        return RoundaboutGlyph.isRoundabout(model) ? new Resolution(model, Source.MODEL) : new Resolution(text.icon, Source.TEXT);
     }
 
     public static Resolution resolveForSource(ManeuverText.Result text, TurnIcon calibrated, TurnIcon sourceIcon) {

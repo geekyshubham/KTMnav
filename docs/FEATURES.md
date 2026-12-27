@@ -14,6 +14,12 @@ This is a static feature inventory, not a claim that every motorcycle firmware o
 | Filtered Gen 3 detection after a background idle wait | `BikeDetector`, `BikeDetectedReceiver`, `Bridge` | Address/preference guards and lifecycle review; offloaded BLE hardware pending |
 | Distance, road, ETA, remaining distance and turn symbols | Navigation sources, `TurnIcon`, `NavTexts`, `RoundaboutGlyph` | JVM vectors and synthetic Android notification delivery |
 | Google Maps maneuver classifier | `GoogleMapsNavSource`, `ManeuverClassifier`, bundled model | Model loads and runs on Android; real Google Maps samples pending |
+| Live distance countdown between navigation app updates (unreleased) | `LiveCountdown`, `LiveDistance`, `TurnFilter`, `SpeedMonitor`, Settings | Unit tests and simulated rides; real GPS and dashboard pending |
+| Prioritised Bluetooth queue, changed-fields-only writes, guidance thread (unreleased) | `GattQueue`, `BccuLink`, `Gen2RfcommTransport`, `GuidanceThread` | Queue and fake-dash tests; delay on a physical dash pending |
+| Google Maps Live Updates notification layout (unreleased) | `GoogleMapsTexts` | Text vectors; real Google Maps notifications pending |
+| Roundabout exits by side of the road, optional clockwise symbols (unreleased) | `TrafficSide`, `RoundaboutGlyph`, Settings | Unit tests; clockwise symbols on a physical dash pending |
+| Reconnect of a frozen dashboard, notification listener recovery (unreleased) | `BccuLink`, `NavListener`, `Bridge` | Fake-dash tests for the reconnect; listener recovery on a phone pending |
+| Pictures and names for all 58 turn symbols, banner and mapping icons (unreleased) | `TurnGlyph`, `TurnNames`, `SymbolTestScreen`, `MainActivity` | Unit tests and rendered screens; a phone check pending |
 | TomTom GO, OsmAnd, Kurviger, Calimoto and Organic Maps notifications | Corresponding `*NavSource` and `*Arrows` classes | Parser/hash tests; 39 recovered literal hash mappings checked; vendor updates pending |
 | Locus Map direct navigation data | `LocusMapSource`, bundled official Locus API | SDK entry points resolve on Android; live Locus IPC pending |
 | CoMaps direct navigation data and permission | `CoMapsNavSource`, `CoMapsDirections` | Direction tests and integration review; live CoMaps IPC pending |

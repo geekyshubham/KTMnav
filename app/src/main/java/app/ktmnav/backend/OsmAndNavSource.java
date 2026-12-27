@@ -160,7 +160,7 @@ public final class OsmAndNavSource implements NavSource {
         if (exit < 1) {
             return null;
         }
-        return RoundaboutGlyph.rightHandForExit(exit);
+        return RoundaboutGlyph.forExit(exit);
     }
 
     public static int roundaboutExitOf(String str) {

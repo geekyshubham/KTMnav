@@ -15,10 +15,14 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import app.ktmnav.backend.ride.RidePrefs;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Public singleton controller that coordinates motorcycle transports, navigation sources,
@@ -29,6 +33,11 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     private static final String TAG = "KTMnav.Bridge";
     private static final long PROVISIONAL_TIMEOUT_MS = 120000L;
     private static final long FIRST_RECONNECT_DELAY_MS = 1500L;
+    private static final int TURN_CLOSE_M = 500;
+    private static final long LISTENER_CHECK_DELAY_MS = 5000L;
+    private static final long COUNTDOWN_RETRY_MS = 1000L;
+    private static final String PREF_LEARNED_PREFIX = "countdown_";
+    public static final String PREF_LEFT_HAND_ROUNDABOUTS = "roundabout_left_hand";
 
     public static final int BANNER_PRIORITY_INFO = DashBannerArbiter.PRIORITY_INFO;
     public static final int BANNER_PRIORITY_TRACK = DashBannerArbiter.PRIORITY_TRACK;
@@ -77,6 +86,11 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
 
     private NavUpdate lastActiveUpdate;
     private String lastActiveSourcePkg;
+    private final LiveCountdown countdown = new LiveCountdown();
+    private final Handler guidanceHandler = GuidanceThread.handler();
+    private final Runnable countdownTick = this::onCountdownTick;
+    private final GuidanceWakeLock guidanceWakeLock;
+    private final AtomicBoolean changePending = new AtomicBoolean();
 
     private Runnable reconnectRunnable;
     private int reconnectAttempts = 0;
@@ -138,7 +152,8 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     private Bridge(Context context) {
         this.appContext = context.getApplicationContext();
         this.bikeManager = new BikeManager(appContext);
-        this.idleDisplayManager = new IdleDisplayManager(appContext);
+        this.guidanceWakeLock = new GuidanceWakeLock(appContext);
+        this.idleDisplayManager = new IdleDisplayManager(appContext, this);
         this.locusMapSource = new LocusMapSource(appContext);
         this.coMapsNavSource = new CoMapsNavSource(appContext);
         this.handlebarController = new HandlebarController(appContext);
@@ -161,8 +176,14 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     }
 
     private void init() {
+        TrafficSide.refresh(appContext);
+        countdown.setEnabled(RidePrefs.liveDistanceEnabled(getPrefs()));
         idleDisplayManager.applySettings();
         features.start();
+        features.rideServices.setSpeedListener((mps, atMs) -> {
+            countdown.speed(mps, atMs);
+            scheduleCountdown(0L);
+        });
         registerActivityLifecycle();
 
         if (bikeManager.hasProvisionalRestore()) {
@@ -189,6 +210,7 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
                     isAppInForeground = true;
                     cancelIdleWatcher();
                     BridgeService.refreshForegroundType(appContext);
+                    checkListenerSoon();
                 }
 
                 @Override
@@ -231,7 +253,11 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     }
 
     public void notifyChanged() {
+        if (!changePending.compareAndSet(false, true)) {
+            return;
+        }
         mainHandler.post(() -> {
+            changePending.set(false);
             for (Listener l : listeners) {
                 try {
                     l.onChanged();
@@ -605,6 +631,7 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
         clearGuidanceFields();
         lastActiveUpdate = null;
         lastActiveSourcePkg = null;
+        stopCountdown();
 
         BikeDetector.disarm(appContext);
 
@@ -758,9 +785,10 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
             idleDisplayManager.onConnectionStateChanged(state);
             if (lastActiveUpdate != null) {
                 AppLog.i(TAG, "Restoring active route after reconnect (" + LogRedact.nav(lastActiveUpdate) + ")");
-                idleDisplayManager.onNavGuidance(lastActiveUpdate);
+                showGuidance();
             }
             features.onBikeConnected();
+            checkListenerSoon();
             Bike active = getActiveBike();
             BridgeService.update(appContext, active != null ? active.name : "KTMnav", "Connected to " + (active != null ? active.name : "motorcycle"));
         } else if (state == ConnectionState.CONNECTING || state == ConnectionState.AUTHENTICATING) {
@@ -991,23 +1019,114 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
 
     // --- Guidance Forwarding & Test ---
 
-    public synchronized void onNavGuidance(String sourcePkg, NavUpdate update) {
+    public void onNavGuidance(String sourcePkg, NavUpdate update) {
+        onNavGuidance(sourcePkg, update, SystemClock.elapsedRealtime());
+    }
+
+    /** postedAtMs: elapsed realtime at which the navigation app published this update. */
+    public synchronized void onNavGuidance(String sourcePkg, NavUpdate update, long postedAtMs) {
         if (update == null) return;
+        TrafficSide.refresh(appContext);
+        NavUpdate resolved = keepKnownArrow(sourcePkg, update);
+        if (!Objects.equals(sourcePkg, lastActiveSourcePkg)) {
+            countdown.restore(getPrefs().getString(PREF_LEARNED_PREFIX + sourcePkg, null));
+        } else if (lastActiveUpdate != null && !lastActiveUpdate.maneuverKey().equals(resolved.maneuverKey())) {
+            saveLearnedCountdown();
+        }
         this.lastSourcePackage = sourcePkg;
         this.currentSource = formatPackageName(sourcePkg);
-        this.lastActiveUpdate = update;
+        this.lastActiveUpdate = resolved;
         this.lastActiveSourcePkg = sourcePkg;
+        countdown.report(resolved.getDistanceText(), resolved.maneuverKey(), postedAtMs, SystemClock.elapsedRealtime());
+        showGuidance();
+    }
 
-        idleDisplayManager.onNavGuidance(update);
-        features.onGuidance(update);
+    private void saveLearnedCountdown() {
+        getPrefs().edit().putString(PREF_LEARNED_PREFIX + lastActiveSourcePkg, countdown.learned()).apply();
+    }
+
+    private void checkListenerSoon() {
+        guidanceHandler.postDelayed(() -> NavListener.ensureConnected(appContext), LISTENER_CHECK_DELAY_MS);
+    }
+
+    /** An arrow that could not be recognised this time keeps its last known meaning while the instruction is unchanged. */
+    private NavUpdate keepKnownArrow(String sourcePkg, NavUpdate update) {
+        NavUpdate previous = lastActiveUpdate;
+        boolean unknown = update.getTurnIcon() == null || update.getTurnIcon() == TurnIcon.UNKNOWN;
+        if (!unknown || previous == null || update.getRoadText() == null || !Objects.equals(sourcePkg, lastActiveSourcePkg)
+                || !Objects.equals(update.getRoadText(), previous.getRoadText())) {
+            return update;
+        }
+        return update.withArrow(previous.getTurnIcon(), update.getArrowPixels());
+    }
+
+    private void showGuidance() {
+        long now = SystemClock.elapsedRealtime();
+        NavUpdate live = forDash(lastActiveUpdate).withDistance(countdown.text(now));
+        int metres = countdown.metres(now);
+        if (activeTransport instanceof BccuBleTransport) {
+            ((BccuBleTransport) activeTransport).setTurnClose(metres >= 0 && metres <= TURN_CLOSE_M);
+        }
+        idleDisplayManager.onNavGuidance(live);
+        features.onGuidance(live);
+        if (isConnected()) {
+            guidanceWakeLock.extend();
+            scheduleCountdown(countdown.nextChangeMs(now));
+        }
+    }
+
+    private NavUpdate forDash(NavUpdate update) {
+        TurnIcon icon = update.getTurnIcon();
+        boolean clockwise = RoundaboutGlyph.isRoundabout(icon) && TrafficSide.isLeftHand()
+                && getPrefs().getBoolean(PREF_LEFT_HAND_ROUNDABOUTS, false);
+        return clockwise ? update.withArrow(RoundaboutGlyph.toLeftHand(icon), update.getArrowPixels()) : update;
+    }
+
+    private void scheduleCountdown(long delayMs) {
+        guidanceHandler.removeCallbacks(countdownTick);
+        if (delayMs >= 0) {
+            guidanceHandler.postDelayed(countdownTick, delayMs);
+        }
+    }
+
+    private synchronized void onCountdownTick() {
+        if (lastActiveUpdate == null || !isConnected()) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        try {
+            if (testTargetTransport == null && !Objects.equals(countdown.text(now), currentDistance)) {
+                showGuidance();
+                return;
+            }
+        } catch (RuntimeException e) {
+            AppLog.w(TAG, "Countdown step failed; trying again", e);
+            scheduleCountdown(COUNTDOWN_RETRY_MS);
+            return;
+        }
+        scheduleCountdown(countdown.nextChangeMs(now));
+    }
+
+    private void stopCountdown() {
+        scheduleCountdown(-1L);
+        countdown.reset();
+        guidanceWakeLock.release();
+        if (activeTransport instanceof BccuBleTransport) {
+            ((BccuBleTransport) activeTransport).setTurnClose(false);
+        }
     }
 
     public synchronized void onNavEnded(String sourcePkg) {
         if (sourcePkg != null && sourcePkg.equals(lastSourcePackage)) {
+            if (lastActiveSourcePkg != null) {
+                saveLearnedCountdown();
+            }
             lastSourcePackage = null;
             lastActiveUpdate = null;
             lastActiveSourcePkg = null;
             this.currentSource = "DASHBOARD";
+            AppLog.i(TAG, "Guidance ended; countdown learned " + countdown.describe());
+            stopCountdown();
             idleDisplayManager.onNavEnded();
             features.onGuidanceEnded();
         }
@@ -1021,12 +1140,14 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
         this.currentTurn = icon != null ? icon.name() : "IDLE";
 
         if (activeTransport != null && activeTransport.getConnectionState() == ConnectionState.CONNECTED) {
-            activeTransport.sendGuidance(dist, road, eta, remaining);
-            if (icon != null) {
-                activeTransport.sendTurnIcon(icon);
-            }
+            activeTransport.sendGuidance(orEmpty(dist), orEmpty(road), orEmpty(eta), orEmpty(remaining),
+                    icon != null ? icon : TurnIcon.UNDEFINED);
         }
         notifyChanged();
+    }
+
+    private static String orEmpty(String text) {
+        return text != null ? text : "";
     }
 
     public synchronized void clearBikeGuidance() {
@@ -1056,8 +1177,7 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
         testTargetTransport = activeTransport;
 
         try {
-            activeTransport.sendGuidance("250 m", "Test turn · Ride safely", "12:00", "5.0 km");
-            activeTransport.sendTurnIcon(TurnIcon.QUITE_RIGHT);
+            activeTransport.sendGuidance("250 m", "Test turn · Ride safely", "12:00", "5.0 km", TurnIcon.QUITE_RIGHT);
         } catch (Exception e) {
             AppLog.w(TAG, "Error sending test guidance", e);
         }
@@ -1067,23 +1187,13 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     }
 
     private synchronized void restoreAfterTest() {
-        if (!isConnected() || activeTransport == null || activeTransport != testTargetTransport) {
+        boolean sameTransport = activeTransport != null && activeTransport == testTargetTransport;
+        testTargetTransport = null;
+        if (!isConnected() || !sameTransport) {
             return;
         }
         if (lastActiveUpdate != null) {
-            try {
-                activeTransport.sendGuidance(
-                        lastActiveUpdate.getDistanceText(),
-                        lastActiveUpdate.getRoadText(),
-                        lastActiveUpdate.getEtaText() != null ? lastActiveUpdate.getEtaText() : "--:--",
-                        lastActiveUpdate.getRemainingDistanceText() != null ? lastActiveUpdate.getRemainingDistanceText() : "N/A"
-                );
-                if (lastActiveUpdate.getTurnIcon() != null) {
-                    activeTransport.sendTurnIcon(lastActiveUpdate.getTurnIcon());
-                }
-            } catch (Exception e) {
-                AppLog.w(TAG, "Error restoring guidance after test", e);
-            }
+            showGuidance();
         } else {
             try {
                 activeTransport.clearGuidance();
@@ -1100,6 +1210,7 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     }
 
     public synchronized void settingsChanged() {
+        countdown.setEnabled(RidePrefs.liveDistanceEnabled(getPrefs()));
         features.settingsChanged();
         if (isAppInForeground) {
             BridgeService.refreshForegroundType(appContext);
@@ -1177,6 +1288,12 @@ public final class Bridge implements BikeLink.ConnectionStateListener {
     }
 
     // --- Telemetry & Dashboard APIs wired to active Gen3 transport ---
+
+    /** How long dashboard writes take on the active Gen 3 link, or null when unknown. */
+    public synchronized String getDisplayTiming() {
+        BccuBleTransport ble = connectedGen3();
+        return ble != null ? ble.getDisplayTiming() : null;
+    }
 
     public Integer getSignalRssi() {
         if (isConnected() && activeTransport instanceof BccuBleTransport) {

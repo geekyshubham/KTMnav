@@ -64,21 +64,21 @@ public final class LocusActions {
             case PASS_PLACE:
                 return TurnIcon.PASS_STATION;
             case ROUNDABOUT_EXIT_1:
-                return RoundaboutGlyph.rightHandForExit(1);
+                return RoundaboutGlyph.forExit(1);
             case ROUNDABOUT_EXIT_2:
-                return RoundaboutGlyph.rightHandForExit(2);
+                return RoundaboutGlyph.forExit(2);
             case ROUNDABOUT_EXIT_3:
-                return RoundaboutGlyph.rightHandForExit(3);
+                return RoundaboutGlyph.forExit(3);
             case ROUNDABOUT_EXIT_4:
-                return RoundaboutGlyph.rightHandForExit(4);
+                return RoundaboutGlyph.forExit(4);
             case ROUNDABOUT_EXIT_5:
-                return RoundaboutGlyph.rightHandForExit(5);
+                return RoundaboutGlyph.forExit(5);
             case ROUNDABOUT_EXIT_6:
-                return RoundaboutGlyph.rightHandForExit(6);
+                return RoundaboutGlyph.forExit(6);
             case ROUNDABOUT_EXIT_7:
-                return RoundaboutGlyph.rightHandForExit(7);
+                return RoundaboutGlyph.forExit(7);
             case ROUNDABOUT_EXIT_8:
-                return RoundaboutGlyph.rightHandForExit(8);
+                return RoundaboutGlyph.forExit(8);
             default:
                 return null;
         }

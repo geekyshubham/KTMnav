@@ -43,7 +43,7 @@ final class RideToolsScreen extends FeatureScreen {
         LinearLayout location = a.dataGroup(b, "Location");
         LinearLayout locationReady = readyRow(location, "Precise location · Ready");
         TextView locationState = status(location);
-        TextView locationNote = note(location, "For the speed alert and ride recording. Rides stay on this phone.");
+        TextView locationNote = note(location, "For the live distance countdown, the speed alert and ride recording. Rides stay on this phone.");
         Button allowLocation = action(location, "Allow location access", true, this::requestLocation);
 
         LinearLayout beeper = a.dataGroup(b, "Turn beeper");
@@ -213,8 +213,6 @@ final class RideToolsScreen extends FeatureScreen {
             a.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + a.getPackageName())));
             return;
         }
-        a.requestRuntime("Allow location access?",
-            "KTMnav uses precise location only for the speed alert and to record rides you choose to record. Location stays on this phone and is never uploaded. Android asks for permission next.",
-            LOCATION, MainActivity.REQUEST_LOCATION, null);
+        a.requestPreciseLocation(null);
     }
 }

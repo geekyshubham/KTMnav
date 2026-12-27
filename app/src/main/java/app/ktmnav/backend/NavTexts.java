@@ -13,7 +13,7 @@ public final class NavTexts {
 
     private static final String EXIT_SEPARATOR = " · ";
     private static final Pattern TIME = Pattern.compile("(\\d{1,2}):(\\d{2})\\s*(am|pm)?", Pattern.CASE_INSENSITIVE);
-    private static final Pattern DISTANCE = Pattern.compile("\\d+([.,]\\d+)?\\s*(km|mi|m)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SPACES = Pattern.compile("\\p{Zs}+");
     private static final Pattern SEGMENT_SEPARATOR = Pattern.compile("[·•\\-–—|]");
 
     private NavTexts() {
@@ -40,7 +40,7 @@ public final class NavTexts {
                             result[0] = String.format(Locale.ROOT, "%02d:%s", hours, mins);
                         }
                     }
-                    if (result[1] == null && DISTANCE.matcher(trim).matches()) {
+                    if (result[1] == null && DistanceText.parse(trim) != null) {
                         result[1] = trim;
                     }
                 }
@@ -69,7 +69,7 @@ public final class NavTexts {
         if (str == null) {
             return null;
         }
-        return str.replaceAll("\\p{Zs}+", " ");
+        return SPACES.matcher(str).replaceAll(" ");
     }
 
     public static String withRoundaboutExit(String road, int exitNumber) {

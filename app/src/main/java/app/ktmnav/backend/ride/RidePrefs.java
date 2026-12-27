@@ -8,6 +8,7 @@ public final class RidePrefs {
     public static final String BEEPER_ENABLED = "beeper_enabled";
     public static final String BEEPER_VOLUME = "beeper_volume";
     public static final String BEEPER_SWAP_LR = "beeper_swap_lr";
+    public static final String LIVE_DISTANCE = "live_distance";
     public static final String OVERSPEED_ENABLED = "overspeed_enabled";
     public static final String OVERSPEED_LIMIT_KMH = "overspeed_limit_kmh";
     public static final String RIDE_RECORDING = "ride_recording";
@@ -67,6 +68,10 @@ public final class RidePrefs {
     public static int beeperVolume(SharedPreferences p) { return clampVolume(intPref(p, BEEPER_VOLUME, DEFAULT_BEEPER_VOLUME)); }
 
     public static boolean beeperSwap(SharedPreferences p) { return p != null && p.getBoolean(BEEPER_SWAP_LR, false); }
+
+    public static boolean liveDistanceEnabled(SharedPreferences prefs) {
+        return prefs.getBoolean(LIVE_DISTANCE, true);
+    }
 
     public static boolean overspeedEnabled(SharedPreferences p) { return p != null && p.getBoolean(OVERSPEED_ENABLED, false); }
 

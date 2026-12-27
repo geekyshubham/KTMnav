@@ -29,6 +29,16 @@ public final class NavUpdate {
         return new NavUpdate(distanceText, roadText, etaText, remainingDistanceText, newIcon, newPixels);
     }
 
+    public NavUpdate withDistance(String newDistance) {
+        return Objects.equals(newDistance, distanceText) ? this
+                : new NavUpdate(newDistance, roadText, etaText, remainingDistanceText, turnIcon, arrowPixels);
+    }
+
+    /** Identifies the maneuver this update belongs to; the counting distance itself is left out. */
+    public String maneuverKey() {
+        return turnIcon + "|" + DistanceText.withoutDistances(roadText);
+    }
+
     public NavUpdate withRoundaboutExit(int exitNumber) {
         String updatedRoad = NavTexts.withRoundaboutExit(roadText, exitNumber);
         if (Objects.equals(updatedRoad, roadText)) {
